@@ -38,6 +38,9 @@ pub(crate) async fn run_worker(
         completed_visits: 0,
         total_visit_duration_seconds: 0,
         bounce_visits: 0,
+        direct_sessions: 0,
+        sessions_by_referrer: HashMap::new(),
+        sessions_by_entry_page: HashMap::new(),
     };
     let mut session_store = new_session_store(config.max_sessions, config.session_ttl_seconds * 1000);
 
@@ -129,12 +132,38 @@ pub(crate) fn ingest_page_view(
     session_store: &mut SessionStore,
     event: crate::models::PageViewEvent,
 ) -> Result<(), String> {
-    if let Some(session_id) = event.session_id {
-        touch_session(session_store, session_id, event.event_time_millis, true)?;
-    }
-
     let path_key = hash_len_key(&event.path);
     let referrer_key = event.referrer.as_ref().map(|value| hash_len_key(value));
+
+    if let Some(session_id) = event.session_id {
+        let touch_output = touch_session(
+            session_store,
+            session_id,
+            event.event_time_millis,
+            true,
+            Some(path_key),
+            referrer_key,
+        )?;
+        if touch_output.new_visit_counted {
+            current_bucket_state.total_visits = current_bucket_state.total_visits.saturating_add(1);
+            if let Some(entry_page_key) = touch_output.entry_page_key {
+                let entry_page_count = current_bucket_state
+                    .sessions_by_entry_page
+                    .entry(entry_page_key)
+                    .or_insert(0);
+                *entry_page_count = entry_page_count.saturating_add(1);
+            }
+            if let Some(entry_referrer_key) = touch_output.entry_referrer_key {
+                let referrer_count = current_bucket_state
+                    .sessions_by_referrer
+                    .entry(entry_referrer_key)
+                    .or_insert(0);
+                *referrer_count = referrer_count.saturating_add(1);
+            } else {
+                current_bucket_state.direct_sessions = current_bucket_state.direct_sessions.saturating_add(1);
+            }
+        }
+    }
 
     upsert_dictionary_value(connection, path_key, &event.path)?;
     if let Some(referrer_value) = event.referrer.as_ref() {
@@ -173,6 +202,9 @@ fn rotate_bucket_if_needed(
     current_bucket_state.completed_visits = 0;
     current_bucket_state.total_visit_duration_seconds = 0;
     current_bucket_state.bounce_visits = 0;
+    current_bucket_state.direct_sessions = 0;
+    current_bucket_state.sessions_by_referrer.clear();
+    current_bucket_state.sessions_by_entry_page.clear();
 
     Ok(())
 }

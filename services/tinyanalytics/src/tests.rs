@@ -13,8 +13,8 @@ use crate::models::{AppState, CurrentBucketState, PageViewEvent, RunWorkerConfig
 use crate::parser::parse_page_view_event;
 use crate::session::{create_session, expire_sessions, new_session_store, touch_session};
 use crate::storage::{
-    floor_to_hour_bucket_start, initialize_schema, now_utc_millis, summary_for_current_bucket,
-    summary_for_historical_bucket, ONE_HOUR_MILLIS,
+    floor_to_hour_bucket_start, hash_len_key, initialize_schema, now_utc_millis, summary_for_current_bucket,
+    summary_for_historical_bucket, upsert_dictionary_value, ONE_HOUR_MILLIS,
 };
 use crate::worker::{ingest_page_view, run_worker};
 
@@ -60,6 +60,9 @@ fn create_current_bucket_state(bucket_start_millis: i64) -> CurrentBucketState {
         completed_visits: 0,
         total_visit_duration_seconds: 0,
         bounce_visits: 0,
+        direct_sessions: 0,
+        sessions_by_referrer: HashMap::new(),
+        sessions_by_entry_page: HashMap::new(),
     }
 }
 
@@ -288,13 +291,26 @@ fn session_expiry_updates_visit_duration_and_bounce_metrics() {
         session.session_id,
         bucket_start_millis + 6_000,
         true,
+        Some(hash_len_key("/landing")),
+        Some(hash_len_key("https://google.com")),
     )
     .expect("expected first page view touch");
+    current_bucket_state.total_visits = current_bucket_state.total_visits.saturating_add(1);
+    *current_bucket_state
+        .sessions_by_entry_page
+        .entry(hash_len_key("/landing"))
+        .or_insert(0) += 1;
+    *current_bucket_state
+        .sessions_by_referrer
+        .entry(hash_len_key("https://google.com"))
+        .or_insert(0) += 1;
     touch_session(
         &mut session_store,
         session.session_id,
         bucket_start_millis + 11_000,
         true,
+        Some(hash_len_key("/pricing")),
+        Some(hash_len_key("https://bing.com")),
     )
     .expect("expected second page view touch");
 
@@ -305,6 +321,15 @@ fn session_expiry_updates_visit_duration_and_bounce_metrics() {
     )
     .expect("expected session expiry sweep");
 
+    upsert_dictionary_value(&mut connection, hash_len_key("/landing"), "/landing")
+        .expect("expected entry page dictionary write");
+    upsert_dictionary_value(
+        &mut connection,
+        hash_len_key("https://google.com"),
+        "https://google.com",
+    )
+    .expect("expected referrer dictionary write");
+
     let summary =
         summary_for_current_bucket(&mut connection, &current_bucket_state).expect("expected summary generation");
 
@@ -314,4 +339,12 @@ fn session_expiry_updates_visit_duration_and_bounce_metrics() {
     assert_eq!(current_bucket_state.total_visit_duration_seconds, 10);
     assert_eq!(summary.avg_visit_duration_seconds, 10.0);
     assert_eq!(summary.bounce_rate, 0.0);
+    assert_eq!(summary.sessions_by_entry_page.get("/landing").copied(), Some(1));
+    assert_eq!(
+        summary
+            .sessions_by_referrer
+            .get("https://google.com")
+            .copied(),
+        Some(1)
+    );
 }

@@ -3,7 +3,8 @@ use std::collections::HashMap;
 use rand::random;
 
 use crate::models::{
-    CreateSessionOutput, CurrentBucketState, KeepAliveEvent, KeepAliveOutput, SessionSlot, SessionStore,
+    CreateSessionOutput, CurrentBucketState, HashLenKey, KeepAliveEvent, KeepAliveOutput, SessionSlot,
+    SessionStore, TouchSessionOutput,
 };
 
 pub(crate) fn new_session_store(max_sessions: usize, ttl_millis: i64) -> SessionStore {
@@ -18,6 +19,8 @@ pub(crate) fn new_session_store(max_sessions: usize, ttl_millis: i64) -> Session
             expires_at_millis: 0,
             page_view_count: 0,
             visit_counted: false,
+            entry_page_key: None,
+            entry_referrer_key: None,
         });
         free_slot_indices.push(slot_index);
     }
@@ -78,7 +81,14 @@ pub(crate) fn keepalive_session(
     session_store: &mut SessionStore,
     event: KeepAliveEvent,
 ) -> Result<KeepAliveOutput, String> {
-    touch_session(session_store, event.session_id, event.event_time_millis, false)?;
+    let _ = touch_session(
+        session_store,
+        event.session_id,
+        event.event_time_millis,
+        false,
+        None,
+        None,
+    )?;
 
     let slot_index = match session_store.session_to_slot_index.get(&event.session_id) {
         Some(value) => *value,
@@ -97,7 +107,9 @@ pub(crate) fn touch_session(
     session_id: u64,
     event_time_millis: i64,
     increment_page_view: bool,
-) -> Result<(), String> {
+    entry_page_key: Option<HashLenKey>,
+    entry_referrer_key: Option<HashLenKey>,
+) -> Result<TouchSessionOutput, String> {
     let slot_index = match session_store.session_to_slot_index.get(&session_id) {
         Some(value) => *value,
         None => return Err("session not found".to_string()),
@@ -112,14 +124,25 @@ pub(crate) fn touch_session(
         slot.last_seen_millis = event_time_millis;
     }
     slot.expires_at_millis = slot.last_seen_millis.saturating_add(session_store.ttl_millis);
+    let mut output = TouchSessionOutput {
+        new_visit_counted: false,
+        entry_page_key: None,
+        entry_referrer_key: None,
+    };
+
     if increment_page_view {
         if !slot.visit_counted {
             slot.visit_counted = true;
+            slot.entry_page_key = entry_page_key;
+            slot.entry_referrer_key = entry_referrer_key;
+            output.new_visit_counted = true;
+            output.entry_page_key = entry_page_key;
+            output.entry_referrer_key = entry_referrer_key;
         }
         slot.page_view_count = slot.page_view_count.saturating_add(1);
     }
 
-    Ok(())
+    Ok(output)
 }
 
 pub(crate) fn expire_sessions(
@@ -163,10 +186,6 @@ pub(crate) fn finalize_session(
         .min(u16::MAX as i64) as u64;
     let is_bounce = slot.page_view_count <= 1;
     if slot.visit_counted {
-        current_bucket_state.total_visits = current_bucket_state.total_visits.saturating_add(1);
-    }
-
-    if slot.visit_counted {
         current_bucket_state.completed_visits = current_bucket_state.completed_visits.saturating_add(1);
         current_bucket_state.total_visit_duration_seconds = current_bucket_state
             .total_visit_duration_seconds
@@ -183,6 +202,8 @@ pub(crate) fn finalize_session(
     slot.expires_at_millis = 0;
     slot.page_view_count = 0;
     slot.visit_counted = false;
+    slot.entry_page_key = None;
+    slot.entry_referrer_key = None;
     session_store.free_slot_indices.push(slot_index);
 
     Ok(())

@@ -21,6 +21,23 @@ pub(crate) fn summary_for_current_bucket(
         pages.insert(path, *page_views);
     }
 
+    let mut sessions_by_entry_page = BTreeMap::new();
+    for (key, sessions) in &current_bucket_state.sessions_by_entry_page {
+        let path = get_dictionary_value(connection, *key)?
+            .unwrap_or_else(|| format!("unknown:{}:{}", key.hash, key.len));
+        sessions_by_entry_page.insert(path, *sessions);
+    }
+
+    let mut sessions_by_referrer = BTreeMap::new();
+    for (key, sessions) in &current_bucket_state.sessions_by_referrer {
+        let referrer = get_dictionary_value(connection, *key)?
+            .unwrap_or_else(|| format!("unknown:{}:{}", key.hash, key.len));
+        sessions_by_referrer.insert(referrer, *sessions);
+    }
+    if current_bucket_state.direct_sessions > 0 {
+        sessions_by_referrer.insert("(direct)".to_string(), current_bucket_state.direct_sessions);
+    }
+
     let avg_visit_duration_seconds = if current_bucket_state.completed_visits == 0 {
         0.0
     } else {
@@ -38,6 +55,8 @@ pub(crate) fn summary_for_current_bucket(
         total_visits: current_bucket_state.total_visits,
         avg_visit_duration_seconds,
         bounce_rate,
+        sessions_by_referrer,
+        sessions_by_entry_page,
     })
 }
 
@@ -82,6 +101,8 @@ pub(crate) fn summary_for_historical_bucket(
         total_visits: 0,
         avg_visit_duration_seconds: 0.0,
         bounce_rate: 0.0,
+        sessions_by_referrer: BTreeMap::new(),
+        sessions_by_entry_page: BTreeMap::new(),
     })
 }
 

@@ -193,6 +193,8 @@ async fn handle_summary(
             total_visits: summary.total_visits,
             avg_visit_duration_seconds: summary.avg_visit_duration_seconds,
             bounce_rate: summary.bounce_rate,
+            sessions_by_referrer: summary.sessions_by_referrer,
+            sessions_by_entry_page: summary.sessions_by_entry_page,
         })
         .into_response(),
         Ok(Err(error_message)) => {

@@ -41,6 +41,8 @@ pub(crate) struct Summary {
     pub(crate) total_visits: u64,
     pub(crate) avg_visit_duration_seconds: f64,
     pub(crate) bounce_rate: f64,
+    pub(crate) sessions_by_referrer: BTreeMap<String, u64>,
+    pub(crate) sessions_by_entry_page: BTreeMap<String, u64>,
 }
 
 #[derive(Debug)]
@@ -72,6 +74,9 @@ pub(crate) struct CurrentBucketState {
     pub(crate) completed_visits: u64,
     pub(crate) total_visit_duration_seconds: u64,
     pub(crate) bounce_visits: u64,
+    pub(crate) direct_sessions: u64,
+    pub(crate) sessions_by_referrer: HashMap<HashLenKey, u64>,
+    pub(crate) sessions_by_entry_page: HashMap<HashLenKey, u64>,
 }
 
 #[derive(Debug)]
@@ -83,6 +88,8 @@ pub(crate) struct SessionSlot {
     pub(crate) expires_at_millis: i64,
     pub(crate) page_view_count: u8,
     pub(crate) visit_counted: bool,
+    pub(crate) entry_page_key: Option<HashLenKey>,
+    pub(crate) entry_referrer_key: Option<HashLenKey>,
 }
 
 #[derive(Debug)]
@@ -121,6 +128,13 @@ pub(crate) struct KeepAliveOutput {
     pub(crate) expires_at_millis: i64,
 }
 
+#[derive(Debug)]
+pub(crate) struct TouchSessionOutput {
+    pub(crate) new_visit_counted: bool,
+    pub(crate) entry_page_key: Option<HashLenKey>,
+    pub(crate) entry_referrer_key: Option<HashLenKey>,
+}
+
 #[derive(Deserialize)]
 pub(crate) struct SummaryQuery {
     pub(crate) bucket: String,
@@ -139,4 +153,6 @@ pub(crate) struct SummaryResponse {
     pub(crate) total_visits: u64,
     pub(crate) avg_visit_duration_seconds: f64,
     pub(crate) bounce_rate: f64,
+    pub(crate) sessions_by_referrer: BTreeMap<String, u64>,
+    pub(crate) sessions_by_entry_page: BTreeMap<String, u64>,
 }
