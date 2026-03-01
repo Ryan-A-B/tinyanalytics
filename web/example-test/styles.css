@@ -1,0 +1,52 @@
+:root {
+  font-family: "Segoe UI", Arial, sans-serif;
+  color: #1b1b1b;
+  background: #f7f9fc;
+}
+
+body {
+  margin: 0;
+  padding: 24px;
+}
+
+.container {
+  max-width: 900px;
+  margin: 0 auto;
+}
+
+header h1 {
+  margin: 0 0 8px;
+}
+
+.nav {
+  display: flex;
+  gap: 12px;
+  margin: 18px 0;
+  flex-wrap: wrap;
+}
+
+.nav a {
+  text-decoration: none;
+  background: #e8eefc;
+  color: #143067;
+  border: 1px solid #c7d7ff;
+  padding: 8px 12px;
+  border-radius: 8px;
+}
+
+.card {
+  background: #fff;
+  border: 1px solid #e4e8f0;
+  border-radius: 10px;
+  padding: 14px;
+  margin: 14px 0;
+}
+
+pre {
+  margin: 0;
+  background: #0f172a;
+  color: #d7e3ff;
+  border-radius: 8px;
+  padding: 12px;
+  overflow: auto;
+}

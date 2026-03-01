@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>TinyAnalytics Example - Home</title>
+    <link rel="stylesheet" href="./styles.css" />
+    <script
+      defer
+      src="../tracker-script/tinyanalytics-v0.autotrack.js"
+      data-endpoint="http://localhost:8080"
+      data-include-referrer="true"
+      data-debug="true"
+    ></script>
+    <script defer src="./app.js"></script>
+  </head>
+  <body>
+    <main class="container">
+      <header>
+        <h1>TinyAnalytics Example Site</h1>
+        <p>Every page view is tracked automatically. Summary refreshes automatically every 2s.</p>
+      </header>
+
+      <nav class="nav">
+        <a href="./index.html">Home</a>
+        <a href="./pricing.html">Pricing</a>
+        <a href="./docs.html">Docs</a>
+        <a href="./about.html">About</a>
+      </nav>
+
+      <section class="card">
+        <h2>Current Page</h2>
+        <p id="current-path"></p>
+      </section>
+
+      <section class="card">
+        <h2>Live Summary (bucket=1h, index=0)</h2>
+        <p id="summary-meta"></p>
+        <pre id="summary-output">Loading...</pre>
+      </section>
+    </main>
+  </body>
+</html>

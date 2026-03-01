@@ -1,0 +1,8 @@
+target
+.git
+.gitignore
+analytics_v0.db
+*.db
+*.sqlite
+*.sqlite3
+node_modules

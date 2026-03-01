@@ -1,0 +1,6 @@
+target/
+**/target/
+services/tinyanalytics/data/
+*.db
+*.sqlite
+*.sqlite3

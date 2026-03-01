@@ -1,0 +1,29 @@
+# Browser Script (V0)
+
+## Install (Single Script)
+
+Copy `browser/tinyanalytics-v0.autotrack.js` to your website assets and include it:
+
+```html
+<script
+  defer
+  src="/assets/tinyanalytics-v0.autotrack.js"
+  data-endpoint="https://analytics.example.com"
+  data-include-referrer="true"
+></script>
+```
+
+## Notes
+
+- Script auto-tracks page views on:
+  - initial page load
+  - `history.pushState`
+  - `history.replaceState`
+  - browser `popstate`
+  - hash route changes
+- Script sends binary payloads to `POST /v0/events` (single event route).
+- Script creates a session via `POST /v0/sessions` on init.
+- Script sends keepalive heartbeats through `POST /v0/events` every 5s.
+- `data-endpoint` can be base URL (`https://analytics.example.com`) or full event endpoint.
+- If `data-endpoint` is missing, same-origin is used.
+- `data-include-referrer=\"false\"` disables referrer tracking.
