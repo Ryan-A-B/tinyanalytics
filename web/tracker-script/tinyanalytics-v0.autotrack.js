@@ -5,6 +5,7 @@
   var includeReferrer = true;
   var debug = false;
   var heartbeatIntervalMillis = 5000;
+  var writeToken = "";
 
   if (typeof window.TINYANALYTICS_ENDPOINT === "string" && window.TINYANALYTICS_ENDPOINT.length > 0) {
     endpointBase = window.TINYANALYTICS_ENDPOINT;
@@ -12,6 +13,9 @@
 
   if (typeof window.TINYANALYTICS_DEBUG === "boolean") {
     debug = window.TINYANALYTICS_DEBUG;
+  }
+  if (typeof window.TINYANALYTICS_WRITE_TOKEN === "string" && window.TINYANALYTICS_WRITE_TOKEN.length > 0) {
+    writeToken = window.TINYANALYTICS_WRITE_TOKEN;
   }
 
   var scriptElement = document.currentScript;
@@ -27,6 +31,7 @@
     if (scriptElement.getAttribute("data-debug") === "true") {
       debug = true;
     }
+    writeToken = scriptElement.getAttribute("data-write-token") || writeToken;
   }
 
   if (!endpointBase) {
@@ -67,11 +72,19 @@
   }
 
   function eventEndpointPath() {
-    return endpointBase + "/v0/events";
+    return withWriteToken(endpointBase + "/v0/events");
   }
 
   function sessionEndpointPath() {
-    return endpointBase + "/v0/sessions";
+    return withWriteToken(endpointBase + "/v0/sessions");
+  }
+
+  function withWriteToken(url) {
+    if (!writeToken) {
+      return url;
+    }
+    var separator = url.indexOf("?") === -1 ? "?" : "&";
+    return url + separator + "access_token=" + encodeURIComponent(writeToken);
   }
 
   function nowMillis() {

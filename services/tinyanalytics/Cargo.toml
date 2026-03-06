@@ -13,3 +13,6 @@ crc = "3"
 tower-http = { version = "0.6", features = ["cors"] }
 tower = { version = "0.5", features = ["util"] }
 rand = "0.8"
+jsonwebtoken = "9"
+clap = { version = "4", features = ["derive"] }
+dialoguer = "0.11"

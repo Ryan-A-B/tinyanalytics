@@ -1,7 +1,12 @@
 (function () {
   "use strict";
 
-  var summaryUrl = "http://localhost:8080/v0/summary?bucket=1h&index=0";
+  var summaryUrl = "http://localhost:9200/v0/summary?bucket=1h&index=0";
+  var readToken =
+    typeof window.TINYANALYTICS_READ_TOKEN === "string" ? window.TINYANALYTICS_READ_TOKEN : "";
+  if (readToken) {
+    summaryUrl += "&access_token=" + encodeURIComponent(readToken);
+  }
   var refreshIntervalMillis = 2000;
 
   var currentPathElement = document.getElementById("current-path");

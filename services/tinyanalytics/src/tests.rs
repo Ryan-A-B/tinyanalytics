@@ -8,6 +8,7 @@ use rusqlite::Connection;
 use tokio::sync::mpsc;
 use tower::ServiceExt;
 
+use crate::auth::{create_token, AccessScope, AuthConfig};
 use crate::httpapi::build_router;
 use crate::models::{AppState, CurrentBucketState, PageViewEvent, RunWorkerConfig};
 use crate::parser::parse_page_view_event;
@@ -69,6 +70,22 @@ fn create_current_bucket_state(bucket_start_millis: i64) -> CurrentBucketState {
 fn create_test_db_path() -> PathBuf {
     let unique = format!("tinyanalytics_test_{}_{}.db", std::process::id(), now_utc_millis());
     std::env::temp_dir().join(unique)
+}
+
+fn test_auth_config() -> AuthConfig {
+    AuthConfig {
+        jwt_secret: "test-jwt-secret".to_string(),
+    }
+}
+
+fn test_write_token(config: &AuthConfig) -> String {
+    create_token(config, AccessScope::Write, Some("test-writer".to_string()), 0)
+        .expect("expected write token creation")
+}
+
+fn test_read_token(config: &AuthConfig) -> String {
+    create_token(config, AccessScope::Read, Some("test-reader".to_string()), 0)
+        .expect("expected read token creation")
 }
 
 #[test]
@@ -206,11 +223,16 @@ async fn integration_post_page_view_then_summary_increments() {
         },
     ));
 
-    let app = build_router(AppState { worker_sender });
+    let auth_config = test_auth_config();
+    let write_token = test_write_token(&auth_config);
+    let app = build_router(AppState {
+        worker_sender,
+        auth_config,
+    });
 
     let create_session_request = Request::builder()
         .method("POST")
-        .uri("/v0/sessions")
+        .uri(format!("/v0/sessions?access_token={write_token}"))
         .body(Body::empty())
         .expect("expected valid session request");
     let create_session_response = app
@@ -234,7 +256,7 @@ async fn integration_post_page_view_then_summary_increments() {
     ));
     let post_request = Request::builder()
         .method("POST")
-        .uri("/v0/events")
+        .uri(format!("/v0/events?access_token={write_token}"))
         .header("content-type", "application/octet-stream")
         .body(Body::from(post_payload))
         .expect("expected valid post request");
@@ -246,9 +268,12 @@ async fn integration_post_page_view_then_summary_increments() {
         .expect("expected post response");
     assert_eq!(post_response.status(), StatusCode::ACCEPTED);
 
+    let read_token = test_read_token(&test_auth_config());
     let summary_request = Request::builder()
         .method("GET")
-        .uri("/v0/summary?bucket=1h&index=0")
+        .uri(format!(
+            "/v0/summary?bucket=1h&index=0&access_token={read_token}"
+        ))
         .body(Body::empty())
         .expect("expected valid summary request");
 
@@ -266,6 +291,148 @@ async fn integration_post_page_view_then_summary_increments() {
 
     assert_eq!(summary_json["total_page_views"], 1);
     assert_eq!(summary_json["pages"]["/integration"], 1);
+
+    let _ = fs::remove_file(test_db_path);
+}
+
+#[tokio::test]
+async fn integration_summary_range_supports_presets_and_explicit_indices() {
+    let test_db_path = create_test_db_path();
+    let test_db_path_string = test_db_path
+        .to_str()
+        .expect("expected temp db path to be utf-8")
+        .to_string();
+
+    let (worker_sender, worker_receiver) = mpsc::channel(64);
+    tokio::spawn(run_worker(
+        worker_receiver,
+        test_db_path_string,
+        RunWorkerConfig {
+            max_sessions: 1000,
+            session_ttl_seconds: 12,
+        },
+    ));
+
+    let auth_config = test_auth_config();
+    let write_token = test_write_token(&auth_config);
+    let read_token = test_read_token(&auth_config);
+    let app = build_router(AppState {
+        worker_sender,
+        auth_config,
+    });
+
+    let create_session_request = Request::builder()
+        .method("POST")
+        .uri(format!("/v0/sessions?access_token={write_token}"))
+        .body(Body::empty())
+        .expect("expected valid session request");
+    let create_session_response = app
+        .clone()
+        .oneshot(create_session_request)
+        .await
+        .expect("expected create session response");
+    assert_eq!(create_session_response.status(), StatusCode::OK);
+    let create_session_body = to_bytes(create_session_response.into_body(), usize::MAX)
+        .await
+        .expect("expected create session body");
+    let create_session_json: serde_json::Value =
+        serde_json::from_slice(&create_session_body).expect("expected create session json");
+    let session_id = create_session_json["session_id"].as_u64().expect("expected session id");
+
+    let post_payload = wrap_event_payload(1, encode_page_view_payload(
+        now_utc_millis(),
+        Some(session_id),
+        "/range",
+        Some("https://example.com"),
+    ));
+    let post_request = Request::builder()
+        .method("POST")
+        .uri(format!("/v0/events?access_token={write_token}"))
+        .header("content-type", "application/octet-stream")
+        .body(Body::from(post_payload))
+        .expect("expected valid post request");
+    let post_response = app
+        .clone()
+        .oneshot(post_request)
+        .await
+        .expect("expected post response");
+    assert_eq!(post_response.status(), StatusCode::ACCEPTED);
+
+    let preset_range_request = Request::builder()
+        .method("GET")
+        .uri(format!(
+            "/v0/summary/range?bucket=1h&preset=last_24h&access_token={read_token}"
+        ))
+        .body(Body::empty())
+        .expect("expected valid preset summary range request");
+    let preset_range_response = app
+        .clone()
+        .oneshot(preset_range_request)
+        .await
+        .expect("expected preset summary range response");
+    assert_eq!(preset_range_response.status(), StatusCode::OK);
+    let preset_range_body = to_bytes(preset_range_response.into_body(), usize::MAX)
+        .await
+        .expect("expected preset summary range body");
+    let preset_range_json: serde_json::Value =
+        serde_json::from_slice(&preset_range_body).expect("expected valid preset summary range json");
+
+    assert_eq!(preset_range_json["start_index"], -23);
+    assert_eq!(preset_range_json["end_index"], 0);
+    assert_eq!(preset_range_json["buckets"].as_array().map(|v| v.len()), Some(24));
+    assert_eq!(preset_range_json["buckets"][23]["index"], 0);
+    assert_eq!(preset_range_json["buckets"][23]["total_page_views"], 1);
+    assert_eq!(preset_range_json["buckets"][23]["pages"]["/range"], 1);
+
+    let explicit_range_request = Request::builder()
+        .method("GET")
+        .uri(format!(
+            "/v0/summary/range?bucket=1h&start_index=-2&end_index=0&access_token={read_token}"
+        ))
+        .body(Body::empty())
+        .expect("expected valid explicit summary range request");
+    let explicit_range_response = app
+        .clone()
+        .oneshot(explicit_range_request)
+        .await
+        .expect("expected explicit summary range response");
+    assert_eq!(explicit_range_response.status(), StatusCode::OK);
+    let explicit_range_body = to_bytes(explicit_range_response.into_body(), usize::MAX)
+        .await
+        .expect("expected explicit summary range body");
+    let explicit_range_json: serde_json::Value =
+        serde_json::from_slice(&explicit_range_body).expect("expected valid explicit summary range json");
+    assert_eq!(explicit_range_json["start_index"], -2);
+    assert_eq!(explicit_range_json["end_index"], 0);
+    assert_eq!(explicit_range_json["buckets"].as_array().map(|v| v.len()), Some(3));
+    assert_eq!(explicit_range_json["buckets"][2]["index"], 0);
+    assert_eq!(explicit_range_json["buckets"][2]["pages"]["/range"], 1);
+
+    let today_range_request = Request::builder()
+        .method("GET")
+        .uri(format!(
+            "/v0/summary/range?bucket=1h&preset=today&access_token={read_token}"
+        ))
+        .body(Body::empty())
+        .expect("expected valid today summary range request");
+    let today_range_response = app
+        .oneshot(today_range_request)
+        .await
+        .expect("expected today summary range response");
+    assert_eq!(today_range_response.status(), StatusCode::OK);
+    let today_range_body = to_bytes(today_range_response.into_body(), usize::MAX)
+        .await
+        .expect("expected today summary range body");
+    let today_range_json: serde_json::Value =
+        serde_json::from_slice(&today_range_body).expect("expected valid today summary range json");
+
+    let bucket_count = today_range_json["buckets"]
+        .as_array()
+        .map(|value| value.len())
+        .expect("expected today range buckets array");
+    assert!(bucket_count >= 1);
+    assert!(bucket_count <= 24);
+    assert_eq!(today_range_json["end_index"], 0);
 
     let _ = fs::remove_file(test_db_path);
 }

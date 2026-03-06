@@ -13,7 +13,7 @@ Tiny, low-cost analytics for small websites.
 
 - Memory is the primary constraint.
 - All major memory should be preallocated at startup.
-- Max active sessions is configurable (examples: `100` sessions with ~`32MB` target, `1000` sessions with ~`128MB` target).
+- Max active sessions is configurable (default target: `50` sessions; can be increased as needed).
 - If at max sessions and no expired slots are available, new sessions are dropped.
 - Expired sessions are reset in place and slot memory is reused.
 
@@ -92,7 +92,7 @@ Recommended approach (memory-safe):
 
 Why this fits constraints:
 
-- Active session memory remains bounded (`1000` live slots only).
+- Active session memory remains bounded (`max_sessions` live slots only).
 - No need to keep dormant checkout sessions in RAM.
 - Works with no cookies (uses localStorage client ID + signed token).
 
@@ -270,7 +270,7 @@ Two starter presets:
 
 ## 15) Locked v1 Decisions
 
-- `max_sessions=1000`
+- `max_sessions=50`
 - Keep-alive every `5s`
 - Session TTL `12s`
 - Heartbeat grace is implicit via `TTL(12s) > heartbeat(5s)`

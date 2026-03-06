@@ -1,0 +1,23 @@
+services:
+  backend:
+    build:
+      context: ./services/tinyanalytics
+    image: tinyanalytics:v0
+    container_name: tinyanalytics-backend
+    environment:
+      ANALYTICS_HOST: 0.0.0.0
+      ANALYTICS_PORT: 9200
+      ANALYTICS_DB_PATH: /app/data/analytics_v0.db
+    ports:
+      - "9200:9200"
+    volumes:
+      - ./services/tinyanalytics/data:/app/data
+
+  web:
+    image: python:3.12-alpine
+    container_name: tinyanalytics-example-site
+    command: python -m http.server 9201 --directory /site
+    ports:
+      - "9201:9201"
+    volumes:
+      - ./web:/site:ro

@@ -5,14 +5,14 @@
 This spec converts the decisions in `DESIGN.md` into implementable v1 details:
 
 - bounded memory, preallocated runtime
-- 1000 max active sessions
+- 50 max active sessions (default target)
 - binary ingest, JSON query
 - privacy-safe anonymous tracking
 
 ## 2) Runtime Configuration
 
 ```text
-max_sessions = 1000
+max_sessions = 50
 heartbeat_interval_seconds = 5
 session_ttl_seconds = 12
 offsite_continue_window_seconds = 1800   # 30 min

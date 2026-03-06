@@ -3,6 +3,7 @@ use std::net::SocketAddr;
 
 use tokio::sync::mpsc;
 
+use crate::auth::AuthConfig;
 use crate::httpapi::build_router;
 use crate::models::{AppState, RunWorkerConfig};
 use crate::worker::run_worker;
@@ -18,11 +19,12 @@ pub async fn run_from_env() {
     let max_sessions = env::var("ANALYTICS_MAX_SESSIONS")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(1000);
+        .unwrap_or(50);
     let session_ttl_seconds = env::var("ANALYTICS_SESSION_TTL_SECONDS")
         .ok()
         .and_then(|value| value.parse::<i64>().ok())
         .unwrap_or(12);
+    let auth_config = load_auth_config_from_env();
 
     let (worker_sender, worker_receiver) = mpsc::channel(queue_capacity);
     tokio::spawn(run_worker(
@@ -34,7 +36,10 @@ pub async fn run_from_env() {
         },
     ));
 
-    let state = AppState { worker_sender };
+    let state = AppState {
+        worker_sender,
+        auth_config,
+    };
     let router = build_router(state);
 
     let socket_addr = format!("{host}:{port}")
@@ -49,6 +54,13 @@ pub async fn run_from_env() {
         .with_graceful_shutdown(shutdown_signal())
         .await
         .expect("server error");
+}
+
+pub(crate) fn load_auth_config_from_env() -> AuthConfig {
+    let jwt_secret =
+        env::var("ANALYTICS_JWT_SECRET").unwrap_or_else(|_| "dev-jwt-secret-change-me".to_string());
+
+    AuthConfig { jwt_secret }
 }
 
 async fn shutdown_signal() {

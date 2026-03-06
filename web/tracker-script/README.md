@@ -10,6 +10,7 @@ Copy `browser/tinyanalytics-v0.autotrack.js` to your website assets and include 
   src="/assets/tinyanalytics-v0.autotrack.js"
   data-endpoint="https://analytics.example.com"
   data-include-referrer="true"
+  data-write-token="YOUR_WRITE_TOKEN"
 ></script>
 ```
 
@@ -27,3 +28,4 @@ Copy `browser/tinyanalytics-v0.autotrack.js` to your website assets and include 
 - `data-endpoint` can be base URL (`https://analytics.example.com`) or full event endpoint.
 - If `data-endpoint` is missing, same-origin is used.
 - `data-include-referrer=\"false\"` disables referrer tracking.
+- `data-write-token` is required when backend auth is enabled.

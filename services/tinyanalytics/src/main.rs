@@ -1,4 +1,7 @@
 #[tokio::main]
 async fn main() {
-    tinyanalytics::run_from_env().await;
+    if let Err(error_message) = tinyanalytics::run_from_cli().await {
+        eprintln!("{error_message}");
+        std::process::exit(1);
+    }
 }

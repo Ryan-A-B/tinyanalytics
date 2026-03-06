@@ -11,7 +11,17 @@
 ```bash
 source "$HOME/.cargo/env"
 cd services/tinyanalytics
-cargo run
+cargo run -- serve
+```
+
+## CLI modes
+
+```bash
+# Run API server
+cargo run -- serve
+
+# Open interactive token TUI
+cargo run -- tui
 ```
 
 Service endpoints:
@@ -19,6 +29,11 @@ Service endpoints:
 - `POST /v0/sessions` create session
 - `POST /v0/events` binary ingest for all event types (single route)
 - `GET /v0/summary?bucket=1h&index=0` summary JSON
+
+Auth env vars:
+
+- `ANALYTICS_JWT_SECRET` signs/verifies access tokens
+- create/check tokens via `cargo run -- tui`
 
 ## Docker
 

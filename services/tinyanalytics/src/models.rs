@@ -3,9 +3,12 @@ use std::collections::{BTreeMap, HashMap};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::auth::AuthConfig;
+
 #[derive(Clone)]
 pub(crate) struct AppState {
     pub(crate) worker_sender: mpsc::Sender<WorkerMessage>,
+    pub(crate) auth_config: AuthConfig,
 }
 
 #[derive(Debug)]
@@ -139,6 +142,21 @@ pub(crate) struct TouchSessionOutput {
 pub(crate) struct SummaryQuery {
     pub(crate) bucket: String,
     pub(crate) index: i32,
+    pub(crate) access_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct SummaryRangeQuery {
+    pub(crate) bucket: String,
+    pub(crate) start_index: Option<i32>,
+    pub(crate) end_index: Option<i32>,
+    pub(crate) preset: Option<String>,
+    pub(crate) access_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct AccessTokenQuery {
+    pub(crate) access_token: Option<String>,
 }
 
 pub(crate) struct RunWorkerConfig {
@@ -155,4 +173,25 @@ pub(crate) struct SummaryResponse {
     pub(crate) bounce_rate: f64,
     pub(crate) sessions_by_referrer: BTreeMap<String, u64>,
     pub(crate) sessions_by_entry_page: BTreeMap<String, u64>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct SummaryRangeBucketResponse {
+    pub(crate) index: i32,
+    pub(crate) bucket_start_millis: i64,
+    pub(crate) total_page_views: u64,
+    pub(crate) pages: BTreeMap<String, u64>,
+    pub(crate) total_visits: u64,
+    pub(crate) avg_visit_duration_seconds: f64,
+    pub(crate) bounce_rate: f64,
+    pub(crate) sessions_by_referrer: BTreeMap<String, u64>,
+    pub(crate) sessions_by_entry_page: BTreeMap<String, u64>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct SummaryRangeResponse {
+    pub(crate) bucket: String,
+    pub(crate) start_index: i32,
+    pub(crate) end_index: i32,
+    pub(crate) buckets: Vec<SummaryRangeBucketResponse>,
 }
