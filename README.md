@@ -29,19 +29,57 @@ Service endpoints:
 - `POST /v0/sessions` create session
 - `POST /v0/events` binary ingest for all event types (single route)
 - `GET /v0/summary?bucket=1h&index=0` summary JSON
+- `GET /v0/summary/range?bucket=1h&start_index=-23&end_index=0` summary range JSON
 
 Auth env vars:
 
 - `ANALYTICS_JWT_SECRET` signs/verifies access tokens
 - create/check tokens via `cargo run -- tui`
 
-## Docker
+## Docker (single container)
 
 ```bash
-cd services/tinyanalytics
-docker build -t tinyanalytics:v0 .
-docker run --rm -p 8080:8080 -v "$(pwd)/data:/app/data" tinyanalytics:v0
+./build.sh
+./run.sh
 ```
+
+`./build.sh` defaults to `tinyanalytics:v0`.
+
+`./run.sh` defaults to `tinyanalytics:v0` on port `8080` and mounts:
+
+- `./services/tinyanalytics/data:/app/data`
+
+## Dev stack (backend + example site)
+
+```bash
+./dev.sh
+```
+
+This starts:
+
+- backend API on `http://localhost:9200`
+- example static site on `http://localhost:9201/example-test/index.html`
+
+## Summary range API
+
+Examples:
+
+```bash
+# Last 24 hourly buckets
+GET /v0/summary/range?bucket=1h&preset=last_24h&access_token=...
+
+# Buckets since UTC midnight today
+GET /v0/summary/range?bucket=1h&preset=today&access_token=...
+
+# Explicit range
+GET /v0/summary/range?bucket=1h&start_index=-23&end_index=0&access_token=...
+```
+
+Rules:
+
+- `bucket` must be `1h`
+- indices are relative to current hour bucket (`0` is current, `-1` is previous)
+- `start_index <= end_index <= 0`
 
 ## Browser install
 
@@ -65,3 +103,4 @@ It:
 - is now a small multi-page site (`index`, `pricing`, `docs`, `about`)
 - auto-tracks page views on every page load/navigation
 - auto-refreshes `GET /v0/summary?bucket=1h&index=0` and displays JSON output
+- expects tokens in page placeholders (`REPLACE_WITH_READ_TOKEN`, `REPLACE_WITH_WRITE_TOKEN`)
