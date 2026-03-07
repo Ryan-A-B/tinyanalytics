@@ -45,7 +45,7 @@ Auth env vars:
 
 `./build.sh` defaults to `tinyanalytics:v0`.
 
-`./run.sh` defaults to `tinyanalytics:v0` on port `8080` and mounts:
+`./run.sh` defaults to `tinyanalytics:v0` on port `9000` and mounts:
 
 - `./services/tinyanalytics/data:/app/data`
 
@@ -57,7 +57,7 @@ Auth env vars:
 
 This starts:
 
-- backend API on `http://localhost:9200`
+- backend API on `http://localhost:9000`
 - example static site on `http://localhost:9201/example-test/index.html`
 
 ## Summary range API

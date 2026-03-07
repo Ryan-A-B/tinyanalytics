@@ -6,10 +6,10 @@ services:
     container_name: tinyanalytics-backend
     environment:
       ANALYTICS_HOST: 0.0.0.0
-      ANALYTICS_PORT: 9200
+      ANALYTICS_PORT: 9000
       ANALYTICS_DB_PATH: /app/data/analytics_v0.db
     ports:
-      - "9200:9200"
+      - "9000:9000"
     volumes:
       - ./services/tinyanalytics/data:/app/data
 

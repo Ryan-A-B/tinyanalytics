@@ -5,8 +5,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DATA_DIR="${SCRIPT_DIR}/services/tinyanalytics/data"
 
 IMAGE_TAG="${1:-tinyanalytics:v0}"
-HOST_PORT="${2:-4500}"
-CONTAINER_PORT="${3:-8080}"
+HOST_PORT="${2:-9000}"
+CONTAINER_PORT="${3:-9000}"
 
 mkdir -p "${DATA_DIR}"
 chmod 0777 "${DATA_DIR}"

@@ -1,7 +1,7 @@
 (function () {
   "use strict";
 
-  var summaryUrl = "http://localhost:9200/v0/summary?bucket=1h&index=0";
+  var summaryUrl = "http://localhost:9000/v0/summary?bucket=1h&index=0";
   var readToken =
     typeof window.TINYANALYTICS_READ_TOKEN === "string" ? window.TINYANALYTICS_READ_TOKEN : "";
   if (readToken) {

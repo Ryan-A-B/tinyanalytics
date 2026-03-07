@@ -11,7 +11,7 @@ use crate::worker::run_worker;
 pub async fn run_from_env() {
     let db_path = env::var("ANALYTICS_DB_PATH").unwrap_or_else(|_| "./analytics_v0.db".to_string());
     let host = env::var("ANALYTICS_HOST").unwrap_or_else(|_| "0.0.0.0".to_string());
-    let port = env::var("ANALYTICS_PORT").unwrap_or_else(|_| "8080".to_string());
+    let port = env::var("ANALYTICS_PORT").unwrap_or_else(|_| "9000".to_string());
     let queue_capacity = env::var("ANALYTICS_QUEUE_CAPACITY")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
