@@ -14,9 +14,12 @@ WORKDIR /app
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
-    && mkdir -p /app/data
+    && groupadd --gid 10001 tinyanalytics \
+    && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /app --shell /usr/sbin/nologin tinyanalytics \
+    && mkdir -p /app/data \
+    && chown -R 10001:10001 /app
 
-COPY --from=builder /app/target/release/tinyanalytics /app/tinyanalytics
+COPY --from=builder --chown=10001:10001 /app/target/release/tinyanalytics /app/tinyanalytics
 
 ENV ANALYTICS_HOST=0.0.0.0
 ENV ANALYTICS_PORT=9000
@@ -27,6 +30,7 @@ ENV ANALYTICS_SESSION_TTL_SECONDS=12
 
 EXPOSE 9000
 VOLUME ["/app/data"]
+USER 10001:10001
 
 ENTRYPOINT ["/app/tinyanalytics"]
 CMD ["serve"]
