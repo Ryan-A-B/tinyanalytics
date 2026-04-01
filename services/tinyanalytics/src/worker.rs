@@ -1,8 +1,9 @@
 use std::collections::HashMap;
+use std::path::Path;
 use std::time::Duration;
 
 use rusqlite::Connection;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::models::{CurrentBucketState, RunWorkerConfig, SessionStore, WorkerMessage};
 use crate::session::{create_session, expire_sessions, keepalive_session, new_session_store, touch_session};
@@ -15,19 +16,16 @@ pub(crate) async fn run_worker(
     mut worker_receiver: mpsc::Receiver<WorkerMessage>,
     db_path: String,
     config: RunWorkerConfig,
-) {
-    let mut connection = match Connection::open(db_path) {
-        Ok(value) => value,
+    startup_ready: Option<oneshot::Sender<Result<(), String>>>,
+) -> Result<(), String> {
+    let mut connection = match initialize_connection(&db_path) {
+        Ok(connection) => connection,
         Err(error) => {
-            eprintln!("failed to open sqlite connection: {error}");
-            return;
+            signal_worker_ready(startup_ready, Err(error.clone()));
+            return Err(error);
         }
     };
-
-    if let Err(error) = initialize_schema(&mut connection) {
-        eprintln!("failed to initialize schema: {error}");
-        return;
-    }
+    signal_worker_ready(startup_ready, Ok(()));
 
     let now_millis = crate::storage::now_utc_millis();
     let mut current_bucket_state = CurrentBucketState {
@@ -87,6 +85,35 @@ pub(crate) async fn run_worker(
                 }
             }
         }
+    }
+
+    Ok(())
+}
+
+fn initialize_connection(db_path: &str) -> Result<Connection, String> {
+    ensure_db_parent_dir(db_path)?;
+
+    let mut connection = Connection::open(db_path)
+        .map_err(|error| format!("failed to open sqlite connection at {db_path}: {error}"))?;
+    initialize_schema(&mut connection).map_err(|error| format!("failed to initialize schema: {error}"))?;
+    Ok(connection)
+}
+
+fn ensure_db_parent_dir(db_path: &str) -> Result<(), String> {
+    let Some(parent_dir) = Path::new(db_path).parent() else {
+        return Ok(());
+    };
+    if parent_dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+
+    std::fs::create_dir_all(parent_dir)
+        .map_err(|error| format!("unable to create parent directory {}: {error}", parent_dir.display()))
+}
+
+fn signal_worker_ready(startup_ready: Option<oneshot::Sender<Result<(), String>>>, result: Result<(), String>) {
+    if let Some(sender) = startup_ready {
+        let _ = sender.send(result);
     }
 }
 

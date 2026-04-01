@@ -9,7 +9,6 @@ HOST_PORT="${2:-9000}"
 CONTAINER_PORT="${3:-9000}"
 
 mkdir -p "${DATA_DIR}"
-chmod 0777 "${DATA_DIR}"
 
 echo "Running Docker image: ${IMAGE_TAG}"
 echo "Ports: ${HOST_PORT}:${CONTAINER_PORT}"

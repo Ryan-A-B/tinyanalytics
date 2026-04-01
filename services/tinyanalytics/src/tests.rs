@@ -221,6 +221,7 @@ async fn integration_post_page_view_then_summary_increments() {
             max_sessions: 1000,
             session_ttl_seconds: 12,
         },
+        None,
     ));
 
     let auth_config = test_auth_config();
@@ -311,6 +312,7 @@ async fn integration_summary_range_supports_presets_and_explicit_indices() {
             max_sessions: 1000,
             session_ttl_seconds: 12,
         },
+        None,
     ));
 
     let auth_config = test_auth_config();

@@ -22,10 +22,7 @@ enum Command {
 pub async fn run_from_cli() -> Result<(), String> {
     let command_line = CommandLine::parse();
     match command_line.command {
-        Command::Serve => {
-            run_from_env().await;
-            Ok(())
-        }
+        Command::Serve => run_from_env().await,
         Command::Tui => run_tui(),
     }
 }

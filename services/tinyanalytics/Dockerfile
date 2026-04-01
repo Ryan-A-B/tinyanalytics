@@ -14,13 +14,9 @@ WORKDIR /app
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --create-home --uid 10001 tinyanalytics \
-    && mkdir -p /app/data \
-    && chown -R tinyanalytics:tinyanalytics /app/data
+    && mkdir -p /app/data
 
 COPY --from=builder /app/target/release/tinyanalytics /app/tinyanalytics
-
-USER tinyanalytics
 
 ENV ANALYTICS_HOST=0.0.0.0
 ENV ANALYTICS_PORT=9000

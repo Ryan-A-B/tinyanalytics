@@ -60,6 +60,8 @@ This starts:
 - backend API on `http://localhost:9000`
 - example static site on `http://localhost:9201/example-test/index.html`
 
+The dev Compose backend uses the container's internal `/app/data` and does not bind-mount the host `data` directory.
+
 ## Summary range API
 
 Examples:
