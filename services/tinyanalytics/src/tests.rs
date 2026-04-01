@@ -14,8 +14,9 @@ use crate::models::{AppState, CurrentBucketState, PageViewEvent, RunWorkerConfig
 use crate::parser::parse_page_view_event;
 use crate::session::{create_session, expire_sessions, new_session_store, touch_session};
 use crate::storage::{
-    floor_to_hour_bucket_start, hash_len_key, initialize_schema, now_utc_millis, summary_for_current_bucket,
-    summary_for_historical_bucket, upsert_dictionary_value, ONE_HOUR_MILLIS,
+    floor_to_hour_bucket_start, flush_current_bucket, hash_len_key, initialize_schema, load_current_bucket_state,
+    now_utc_millis, summary_for_current_bucket, summary_for_historical_bucket, upsert_dictionary_value,
+    ONE_HOUR_MILLIS,
 };
 use crate::worker::{ingest_page_view, run_worker};
 
@@ -203,6 +204,33 @@ fn ingest_page_view_for_historical_bucket_is_persisted() {
 
     assert_eq!(summary.total_page_views, 1);
     assert_eq!(summary.pages.get("/checkout").copied(), Some(1));
+}
+
+#[test]
+fn load_current_bucket_state_restores_persisted_pageviews() {
+    let mut connection = Connection::open_in_memory().expect("expected sqlite in-memory connection");
+    initialize_schema(&mut connection).expect("expected schema initialization to succeed");
+
+    let bucket_start_millis = floor_to_hour_bucket_start(1_700_000_000_000);
+    let mut current_bucket_state = create_current_bucket_state(bucket_start_millis);
+    current_bucket_state.total_page_views = 3;
+    current_bucket_state.pages.insert(hash_len_key("/"), 2);
+    current_bucket_state.pages.insert(hash_len_key("/pricing"), 1);
+
+    upsert_dictionary_value(&mut connection, hash_len_key("/"), "/")
+        .expect("expected root dictionary write");
+    upsert_dictionary_value(&mut connection, hash_len_key("/pricing"), "/pricing")
+        .expect("expected pricing dictionary write");
+    flush_current_bucket(&mut connection, &current_bucket_state).expect("expected current bucket flush");
+
+    let restored_state =
+        load_current_bucket_state(&mut connection, bucket_start_millis).expect("expected current bucket load");
+    let restored_summary = summary_for_current_bucket(&mut connection, &restored_state)
+        .expect("expected restored current bucket summary");
+
+    assert_eq!(restored_summary.total_page_views, 3);
+    assert_eq!(restored_summary.pages.get("/").copied(), Some(2));
+    assert_eq!(restored_summary.pages.get("/pricing").copied(), Some(1));
 }
 
 #[tokio::test]

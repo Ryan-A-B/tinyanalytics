@@ -33,7 +33,7 @@ Service endpoints:
 
 Auth env vars:
 
-- `ANALYTICS_JWT_SECRET` signs/verifies access tokens
+- `ANALYTICS_JWT_SECRET` is required and signs/verifies access tokens
 - create/check tokens via `cargo run -- tui`
 
 ## Docker (single container)
@@ -52,6 +52,8 @@ Auth env vars:
 ## Dev stack (backend + example site)
 
 ```bash
+# optionally copy and edit .env to overrride for dev
+cp .env.example .env
 ./dev.sh
 ```
 

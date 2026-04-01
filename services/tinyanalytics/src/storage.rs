@@ -60,6 +60,66 @@ pub(crate) fn summary_for_current_bucket(
     })
 }
 
+pub(crate) fn load_current_bucket_state(
+    connection: &mut Connection,
+    bucket_start_millis: i64,
+) -> Result<CurrentBucketState, String> {
+    let total_page_views = get_total_for_bucket(connection, bucket_start_millis)?;
+    let mut page_counts = std::collections::HashMap::new();
+
+    let mut statement = connection
+        .prepare(
+            "SELECT path_hash, path_len, page_views
+             FROM pageviews_hourly
+             WHERE bucket_start_millis = ?1",
+        )
+        .map_err(|error| format!("failed preparing current bucket load query: {error}"))?;
+
+    let mut rows = statement
+        .query(params![bucket_start_millis])
+        .map_err(|error| format!("failed querying current bucket rows: {error}"))?;
+
+    while let Some(row) = rows
+        .next()
+        .map_err(|error| format!("failed reading current bucket row: {error}"))?
+    {
+        let path_hash: i64 = row
+            .get(0)
+            .map_err(|error| format!("failed reading current bucket path hash: {error}"))?;
+        let path_len: i64 = row
+            .get(1)
+            .map_err(|error| format!("failed reading current bucket path length: {error}"))?;
+        let page_views: i64 = row
+            .get(2)
+            .map_err(|error| format!("failed reading current bucket page views: {error}"))?;
+
+        if path_len < 0 {
+            return Err("failed loading current bucket: negative path length".to_string());
+        }
+
+        page_counts.insert(
+            HashLenKey {
+                hash: path_hash as u64,
+                len: path_len as u16,
+            },
+            page_views.max(0) as u64,
+        );
+    }
+
+    Ok(CurrentBucketState {
+        bucket_start_millis,
+        total_page_views,
+        pages: page_counts,
+        total_visits: 0,
+        completed_visits: 0,
+        total_visit_duration_seconds: 0,
+        bounce_visits: 0,
+        direct_sessions: 0,
+        sessions_by_referrer: std::collections::HashMap::new(),
+        sessions_by_entry_page: std::collections::HashMap::new(),
+    })
+}
+
 pub(crate) fn summary_for_historical_bucket(
     connection: &mut Connection,
     bucket_start_millis: i64,

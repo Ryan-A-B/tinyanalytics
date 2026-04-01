@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -9,7 +8,7 @@ use crate::models::{CurrentBucketState, RunWorkerConfig, SessionStore, WorkerMes
 use crate::session::{create_session, expire_sessions, keepalive_session, new_session_store, touch_session};
 use crate::storage::{
     floor_to_hour_bucket_start, flush_current_bucket, hash_len_key, increment_bucket_counts, initialize_schema,
-    summary_for_current_bucket, summary_for_historical_bucket, upsert_dictionary_value,
+    load_current_bucket_state, summary_for_current_bucket, summary_for_historical_bucket, upsert_dictionary_value,
 };
 
 pub(crate) async fn run_worker(
@@ -25,21 +24,17 @@ pub(crate) async fn run_worker(
             return Err(error);
         }
     };
-    signal_worker_ready(startup_ready, Ok(()));
 
     let now_millis = crate::storage::now_utc_millis();
-    let mut current_bucket_state = CurrentBucketState {
-        bucket_start_millis: floor_to_hour_bucket_start(now_millis),
-        total_page_views: 0,
-        pages: HashMap::new(),
-        total_visits: 0,
-        completed_visits: 0,
-        total_visit_duration_seconds: 0,
-        bounce_visits: 0,
-        direct_sessions: 0,
-        sessions_by_referrer: HashMap::new(),
-        sessions_by_entry_page: HashMap::new(),
+    let current_bucket_start = floor_to_hour_bucket_start(now_millis);
+    let mut current_bucket_state = match load_current_bucket_state(&mut connection, current_bucket_start) {
+        Ok(current_bucket_state) => current_bucket_state,
+        Err(error) => {
+            signal_worker_ready(startup_ready, Err(error.clone()));
+            return Err(error);
+        }
     };
+    signal_worker_ready(startup_ready, Ok(()));
     let mut session_store = new_session_store(config.max_sessions, config.session_ttl_seconds * 1000);
 
     let mut flush_interval = tokio::time::interval(Duration::from_secs(5));

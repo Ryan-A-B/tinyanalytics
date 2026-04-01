@@ -28,7 +28,7 @@ pub async fn run_from_cli() -> Result<(), String> {
 }
 
 fn run_tui() -> Result<(), String> {
-    let auth_config = load_auth_config_from_env();
+    let auth_config = load_auth_config_from_env()?;
     let theme = ColorfulTheme::default();
 
     loop {

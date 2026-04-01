@@ -7,3 +7,4 @@ services/tinyanalytics/data/
 *.sqlite
 *.sqlite3
 services/tinyanalytics/analytics_v0.db*
+.env

@@ -24,7 +24,7 @@ pub async fn run_from_env() -> Result<(), String> {
         .ok()
         .and_then(|value| value.parse::<i64>().ok())
         .unwrap_or(12);
-    let auth_config = load_auth_config_from_env();
+    let auth_config = load_auth_config_from_env()?;
 
     let (worker_sender, worker_receiver) = mpsc::channel(queue_capacity);
     let (worker_ready_sender, worker_ready_receiver) = oneshot::channel();
@@ -64,11 +64,15 @@ pub async fn run_from_env() -> Result<(), String> {
         .map_err(|error| format!("server error: {error}"))
 }
 
-pub(crate) fn load_auth_config_from_env() -> AuthConfig {
-    let jwt_secret =
-        env::var("ANALYTICS_JWT_SECRET").unwrap_or_else(|_| "dev-jwt-secret-change-me".to_string());
+pub(crate) fn load_auth_config_from_env() -> Result<AuthConfig, String> {
+    let jwt_secret = env::var("ANALYTICS_JWT_SECRET")
+        .map_err(|_| "ANALYTICS_JWT_SECRET must be set".to_string())?;
 
-    AuthConfig { jwt_secret }
+    if jwt_secret.is_empty() {
+        return Err("ANALYTICS_JWT_SECRET must not be empty".to_string());
+    }
+
+    Ok(AuthConfig { jwt_secret })
 }
 
 async fn shutdown_signal() {
