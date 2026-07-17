@@ -11,7 +11,7 @@ use tokio::time::{Instant, Sleep};
 use crate::models::{
     CreateSessionOutput, KeepAliveEvent, KeepAliveOutput, PageViewEvent,
 };
-use crate::storage::{now_utc_millis, ManifestEntry, SessionJournal, StorageHandle};
+use crate::storage::{now_utc_millis, SessionJournal, StorageHandle};
 
 const SESSION_CHANNEL_CAPACITY: usize = 8;
 const SCHEMA_VERSION: u8 = 1;
@@ -62,6 +62,17 @@ pub(crate) enum RouteError {
     NotFound,
     Full,
     Failed(String),
+}
+
+#[derive(Serialize)]
+struct SessionStartedRecord {
+    schema_version: u8,
+    #[serde(rename = "type")]
+    record_type: &'static str,
+    event_time: i64,
+    ingestion_sequence: u64,
+    session_id: u64,
+    started_at: i64,
 }
 
 #[derive(Serialize)]
@@ -144,7 +155,6 @@ impl SessionRegistry {
         drop(state);
 
         let registry = self.clone();
-        let storage = self.inner.storage.clone();
         let ttl = self.inner.ttl;
         tokio::spawn(async move {
             if let Err(error) = run_session_owner(
@@ -152,7 +162,6 @@ impl SessionRegistry {
                 started_at_millis,
                 ttl,
                 journal,
-                storage,
                 registry.clone(),
                 receiver,
             )
@@ -288,12 +297,19 @@ async fn run_session_owner(
     started_at_millis: i64,
     ttl: Duration,
     mut journal: SessionJournal,
-    storage: StorageHandle,
     registry: SessionRegistry,
     mut receiver: mpsc::Receiver<SessionCommand>,
 ) -> Result<(), String> {
     let mut last_activity_at = started_at_millis;
     let mut sequence = 0u64;
+    journal.append_record(&SessionStartedRecord {
+        schema_version: SCHEMA_VERSION,
+        record_type: "session_started",
+        event_time: started_at_millis,
+        ingestion_sequence: sequence,
+        session_id,
+        started_at: started_at_millis,
+    })?;
     let mut timer = Box::pin(tokio::time::sleep(ttl));
     let close_reason;
 
@@ -362,17 +378,8 @@ async fn run_session_owner(
         ended_at,
         reason: close_reason,
     })?;
-    let (relative_path, byte_length) = journal.finish()?;
-    storage
-        .publish(ManifestEntry {
-            schema_version: SCHEMA_VERSION,
-            session_id,
-            relative_path,
-            started_at: started_at_millis,
-            ended_at,
-            byte_length,
-        })
-        .await
+    journal.finish()?;
+    Ok(())
 }
 
 fn accept_command(

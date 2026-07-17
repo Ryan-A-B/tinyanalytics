@@ -6,7 +6,7 @@ use std::time::Duration;
 use crate::app::{load_auth_config_from_env, run_from_env};
 use crate::auth::{create_token, decode_token, parse_access_scope};
 use crate::storage::now_utc_millis;
-use crate::storage::remove_stale_unmanifested_files;
+use crate::storage::remove_stale_temporary_files;
 
 #[derive(Parser)]
 #[command(name = "tinyanalytics")]
@@ -20,7 +20,7 @@ struct CommandLine {
 enum Command {
     Serve,
     Tui,
-    /// Remove old session files that were never published in the manifest.
+    /// Remove old, unlocked session files from the temporary directory.
     Cleanup {
         #[arg(long)]
         data_dir: Option<PathBuf>,
@@ -43,11 +43,11 @@ pub async fn run_from_cli() -> Result<(), String> {
                     .map(PathBuf::from)
                     .unwrap_or_else(|_| PathBuf::from("./data"))
             });
-            let removed = remove_stale_unmanifested_files(
+            let removed = remove_stale_temporary_files(
                 &data_dir,
                 Duration::from_secs(minimum_age_seconds),
             )?;
-            println!("removed {removed} unmanifested session file(s)");
+            println!("removed {removed} temporary session file(s)");
             Ok(())
         }
     }

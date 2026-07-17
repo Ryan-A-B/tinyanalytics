@@ -1,6 +1,6 @@
 # Ingress memory benchmark
 
-## 17 July 2026 baseline
+## 17 July 2026 pre-manifest-removal baseline
 
 Environment:
 
@@ -21,6 +21,6 @@ VmHWM:  13420 kB
 Threads: 13
 ```
 
-The service stayed about 18.9 MiB below the 32 MiB target. Graceful shutdown then produced 32 session files and 32 manifest entries totaling 7.8 MiB.
+The service stayed about 18.9 MiB below the 32 MiB target. Graceful shutdown then produced 32 session files and 32 manifest entries totaling 7.8 MiB. This historical run predates directory-based publication; the manifest task and entries no longer exist.
 
 This is a representative baseline, not the final hostile-load acceptance run. Requests were sent sequentially, so the measurement did not hold all eight slots in all 32 session channels full at the same instant. The final deployment benchmark should add simultaneous channel saturation, spills, and normal observability while preserving the same release build and measurement method.

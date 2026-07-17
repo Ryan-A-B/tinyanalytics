@@ -2,7 +2,7 @@
 
 TinyAnalytics is a small, self-hosted analytics ingress for websites that do not want to send telemetry to a cloud analytics provider.
 
-The ingress is intentionally write-only. It stores each completed session as an immutable JSONL file and publishes that file through an append-only manifest. A separate process can periodically compile reporting projections.
+The ingress is intentionally write-only. It stores each completed session as an immutable JSONL file and publishes it by moving it from a temporary directory into a date-partitioned session directory. A separate process can periodically compile reporting projections.
 
 ## Repository structure
 
@@ -43,11 +43,13 @@ Session files use the session's UTC start date:
 
 ```text
 data/
-  manifest.jsonl
-  sessions/YYYY/MM/DD/{session_id}.jsonl
+  temp/{session_id}.jsonl
+  sessions/YYYY/MM/DD/T{HHMMSS}-{session_id}.jsonl
 ```
 
-Only a completed, closed session file is added to `manifest.jsonl`. The final session record is `session_ended`. Heartbeats update the in-memory `last_activity_at` value but do not add records.
+The partition and filename time use the session's UTC start time. A session begins with `session_started` and ends with `session_ended`. Heartbeats update the in-memory `last_activity_at` value but do not add records.
+
+Active spill files remain under `temp`. After the final record is written and the file handle is closed, the file is atomically renamed into `sessions`. Directory membership is therefore the publication contract: every file under `sessions` is complete and immutable.
 
 Publication uses successful direct writes followed by file-handle close. It does not call `fsync` or promise recovery from sudden power loss.
 
@@ -55,7 +57,7 @@ Only one ingress process can own a storage root. A second process fails startup 
 
 ## Orphan cleanup
 
-Unexpected process exit can leave unmanifested session files. Cleanup is a separate one-shot command and defaults to the agreed ten-minute grace period:
+Unexpected process exit can leave files in `temp`. Cleanup is a separate one-shot command and defaults to the agreed ten-minute grace period. It skips files locked by live session owners:
 
 ```bash
 cargo run -- cleanup --data-dir ./data

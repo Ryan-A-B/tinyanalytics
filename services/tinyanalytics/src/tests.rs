@@ -1,9 +1,11 @@
+use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};
+use fs2::FileExt;
 use tower::ServiceExt;
 
 use crate::auth::{create_token, AccessScope, AuthConfig};
@@ -12,8 +14,8 @@ use crate::models::{AppState, KeepAliveEvent, PageViewEvent};
 use crate::parser::parse_page_view_event;
 use crate::session::SessionRegistry;
 use crate::storage::{
-    now_utc_millis, remove_stale_unmanifested_files, repair_manifest_for_test,
-    utc_date_for_test, StorageRuntime, SESSION_BUFFER_CAPACITY,
+    now_utc_millis, remove_stale_temporary_files, utc_path_parts_for_test, StorageRuntime,
+    SESSION_BUFFER_CAPACITY,
 };
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -76,12 +78,34 @@ fn create_registry(
     .expect("session registry should be created")
 }
 
-fn read_manifest_entry(root: &Path) -> serde_json::Value {
-    let manifest = std::fs::read_to_string(root.join("manifest.jsonl"))
-        .expect("manifest should be readable");
-    let lines = manifest.lines().collect::<Vec<_>>();
-    assert_eq!(lines.len(), 1);
-    serde_json::from_str(lines[0]).expect("manifest entry should be valid JSON")
+fn completed_session_files(root: &Path) -> Vec<PathBuf> {
+    fn visit(directory: &Path, files: &mut Vec<PathBuf>) {
+        let entries = match std::fs::read_dir(directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => panic!("failed to read {}: {error}", directory.display()),
+        };
+        for entry in entries {
+            let path = entry.expect("directory entry should be readable").path();
+            if path.is_dir() {
+                visit(&path, files);
+            } else if path.extension().and_then(|value| value.to_str()) == Some("jsonl") {
+                files.push(path);
+            }
+        }
+    }
+
+    let mut files = Vec::new();
+    visit(&root.join("sessions"), &mut files);
+    files.sort();
+    files
+}
+
+fn read_only_completed_session(root: &Path) -> (PathBuf, String) {
+    let files = completed_session_files(root);
+    assert_eq!(files.len(), 1);
+    let contents = std::fs::read_to_string(&files[0]).expect("session should be readable");
+    (files[0].clone(), contents)
 }
 
 #[test]
@@ -110,52 +134,46 @@ fn parse_page_view_event_requires_session_id() {
 }
 
 #[test]
-fn utc_partition_uses_session_start_date() {
+fn utc_partition_and_filename_use_session_start_time() {
     assert_eq!(
-        utc_date_for_test(0).expect("epoch should convert"),
-        (1970, 1, 1)
+        utc_path_parts_for_test(0).expect("epoch should convert"),
+        (1970, 1, 1, 0, 0, 0)
     );
     assert_eq!(
-        utc_date_for_test(1_700_000_000_000).expect("timestamp should convert"),
-        (2023, 11, 14)
+        utc_path_parts_for_test(1_700_000_000_000).expect("timestamp should convert"),
+        (2023, 11, 14, 22, 13, 20)
     );
 }
 
 #[test]
-fn manifest_recovery_truncates_incomplete_tail() {
-    let root = test_directory("manifest_repair");
-    std::fs::create_dir_all(&root).expect("test root should be created");
-    let manifest_path = root.join("manifest.jsonl");
-    std::fs::write(&manifest_path, b"{\"complete\":true}\n{\"partial\":")
-        .expect("fixture should be written");
-    repair_manifest_for_test(&manifest_path).expect("manifest should be repaired");
-    assert_eq!(
-        std::fs::read(&manifest_path).expect("manifest should be readable"),
-        b"{\"complete\":true}\n"
-    );
-    let _ = std::fs::remove_dir_all(root);
-}
-
-#[test]
-fn cleanup_removes_only_unmanifested_session_files() {
+fn cleanup_removes_only_unlocked_temporary_session_files() {
     let root = test_directory("cleanup");
+    let temporary_dir = root.join("temp");
     let session_dir = root.join("sessions/2026/07/17");
+    std::fs::create_dir_all(&temporary_dir).expect("temporary directory should be created");
     std::fs::create_dir_all(&session_dir).expect("session directory should be created");
-    let published = session_dir.join("1.jsonl");
-    let orphan = session_dir.join("2.jsonl");
+    let published = session_dir.join("T120000-1.jsonl");
+    let orphan = temporary_dir.join("2.jsonl");
+    let active_path = temporary_dir.join("3.jsonl");
     std::fs::write(&published, b"published\n").expect("published fixture should be written");
     std::fs::write(&orphan, b"orphan\n").expect("orphan fixture should be written");
-    std::fs::write(
-        root.join("manifest.jsonl"),
-        b"{\"relative_path\":\"sessions/2026/07/17/1.jsonl\"}\n",
-    )
-    .expect("manifest fixture should be written");
+    std::fs::write(&active_path, b"active\n").expect("active fixture should be written");
+    let active_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&active_path)
+        .expect("active fixture should open");
+    active_file
+        .try_lock_exclusive()
+        .expect("active fixture should lock");
 
-    let removed = remove_stale_unmanifested_files(&root, Duration::ZERO)
+    let removed = remove_stale_temporary_files(&root, Duration::ZERO)
         .expect("cleanup should succeed");
     assert_eq!(removed, 1);
     assert!(published.exists());
     assert!(!orphan.exists());
+    assert!(active_path.exists());
+    FileExt::unlock(&active_file).expect("active fixture should unlock");
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -312,20 +330,22 @@ async fn http_page_view_is_published_on_shutdown() {
         .await
         .expect("event request should complete");
     assert_eq!(event_response.status(), StatusCode::ACCEPTED);
-    assert!(!root.join("manifest.jsonl").readable_nonempty());
+    assert!(completed_session_files(&root).is_empty());
 
     sessions
         .shutdown(Duration::from_secs(1))
         .await
         .expect("sessions should shut down");
     storage.shutdown().await.expect("storage should shut down");
-    let entry = read_manifest_entry(&root);
-    let contents = std::fs::read_to_string(
-        root.join(entry["relative_path"].as_str().expect("path should exist")),
-    )
-    .expect("session should be readable");
+    let (session_path, contents) = read_only_completed_session(&root);
+    assert!(session_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            name.starts_with('T') && name.ends_with(&format!("-{session_id}.jsonl"))
+        }));
     assert!(contents.contains("\"path\":\"/from-http\""));
-    assert_eq!(contents.lines().count(), 2);
+    assert_eq!(contents.lines().count(), 3);
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -358,31 +378,31 @@ async fn pings_do_not_fill_the_session_file() {
             .expect("ping should be accepted");
     }
 
-    assert!(!root.join("manifest.jsonl").readable_nonempty());
+    assert!(completed_session_files(&root).is_empty());
     sessions
         .shutdown(Duration::from_secs(1))
         .await
         .expect("sessions should shut down");
     storage.shutdown().await.expect("storage should shut down");
 
-    let entry = read_manifest_entry(&root);
-    let relative_path = entry["relative_path"]
-        .as_str()
-        .expect("manifest should contain path");
-    let session_contents = std::fs::read_to_string(root.join(relative_path))
-        .expect("session file should be readable");
+    let (session_path, session_contents) = read_only_completed_session(&root);
     let records = session_contents
         .lines()
         .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("record should be JSON"))
         .collect::<Vec<_>>();
-    assert_eq!(records.len(), 2);
-    assert_eq!(records[0]["type"], "page_view");
-    assert_eq!(records[1]["type"], "session_ended");
-    assert!(records[1]["last_activity_at"].as_i64().is_some());
-    assert_eq!(records[1]["reason"], "shutdown");
+    assert_eq!(records.len(), 3);
+    assert_eq!(records[0]["type"], "session_started");
+    assert_eq!(records[0]["session_id"], created.session_id);
+    assert_eq!(records[0]["started_at"], started_at);
+    assert_eq!(records[1]["type"], "page_view");
+    assert_eq!(records[2]["type"], "session_ended");
+    assert!(records[2]["last_activity_at"].as_i64().is_some());
+    assert_eq!(records[2]["reason"], "shutdown");
     assert_eq!(
-        entry["byte_length"].as_u64(),
-        Some(session_contents.len() as u64)
+        std::fs::metadata(session_path)
+            .expect("session metadata should exist")
+            .len(),
+        session_contents.len() as u64
     );
     let _ = std::fs::remove_dir_all(root);
 }
@@ -405,11 +425,7 @@ async fn ttl_self_closes_and_publishes_session() {
     .expect("session should expire");
     storage.shutdown().await.expect("storage should shut down");
 
-    let entry = read_manifest_entry(&root);
-    let contents = std::fs::read_to_string(
-        root.join(entry["relative_path"].as_str().expect("path should exist")),
-    )
-    .expect("session should be readable");
+    let (_, contents) = read_only_completed_session(&root);
     let ended: serde_json::Value =
         serde_json::from_str(contents.lines().last().expect("session should have a record"))
             .expect("session end should be JSON");
@@ -423,8 +439,9 @@ async fn repeated_events_spill_without_growing_the_session_buffer() {
     let root = test_directory("spill");
     let mut storage = StorageRuntime::open(root.clone()).expect("storage should open");
     let sessions = create_registry(&storage, 1, Duration::from_secs(60));
+    let started_at = 1_700_000_000_000;
     let created = sessions
-        .create_session(now_utc_millis())
+        .create_session(started_at)
         .expect("session should be created");
     let path = format!("/{}", "x".repeat(780));
 
@@ -439,18 +456,30 @@ async fn repeated_events_spill_without_growing_the_session_buffer() {
             .await
             .expect("event should be accepted");
     }
+    let temporary_path = root
+        .join("temp")
+        .join(format!("{}.jsonl", created.session_id));
+    assert!(temporary_path.exists());
+    assert!(completed_session_files(&root).is_empty());
+
     sessions
         .shutdown(Duration::from_secs(2))
         .await
         .expect("sessions should shut down");
     storage.shutdown().await.expect("storage should shut down");
 
-    let entry = read_manifest_entry(&root);
-    let session_path = root.join(entry["relative_path"].as_str().expect("path should exist"));
+    let (session_path, contents) = read_only_completed_session(&root);
+    assert!(!temporary_path.exists());
+    assert_eq!(
+        session_path.strip_prefix(&root).expect("path should be relative"),
+        Path::new(&format!(
+            "sessions/2023/11/14/T221320-{}.jsonl",
+            created.session_id
+        ))
+    );
     let metadata = std::fs::metadata(&session_path).expect("session metadata should exist");
     assert!(metadata.len() > SESSION_BUFFER_CAPACITY as u64);
-    let contents = std::fs::read_to_string(session_path).expect("session should be valid UTF-8");
-    assert_eq!(contents.lines().count(), 361);
+    assert_eq!(contents.lines().count(), 362);
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(contents.lines().last().unwrap())
             .expect("last record should be JSON")["type"],
@@ -504,18 +533,6 @@ fn zero_capacity_is_rejected() {
         storage.shutdown().await.expect("storage should shut down");
         let _ = std::fs::remove_dir_all(root);
     });
-}
-
-trait ReadableNonempty {
-    fn readable_nonempty(&self) -> bool;
-}
-
-impl ReadableNonempty for PathBuf {
-    fn readable_nonempty(&self) -> bool {
-        std::fs::metadata(self)
-            .map(|metadata| metadata.len() > 0)
-            .unwrap_or(false)
-    }
 }
 
 fn wrap_http_event(event_type: u8, payload: Vec<u8>) -> Vec<u8> {

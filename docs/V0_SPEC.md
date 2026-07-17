@@ -55,6 +55,12 @@ Page views return `202`. Heartbeats return the session ID and renewed expiry.
 
 ## Persistent records
 
+The first line is a session-started record:
+
+```json
+{"schema_version":1,"type":"session_started","event_time":1700000000000,"ingestion_sequence":0,"session_id":123,"started_at":1700000000000}
+```
+
 Example page view:
 
 ```json
@@ -69,12 +75,18 @@ The last line is always a session-ended record:
 
 Heartbeats never become persistent records.
 
-## Manifest
+## Publication
 
-Example entry:
+Active and spilled sessions use:
 
-```json
-{"schema_version":1,"session_id":123,"relative_path":"sessions/2023/11/14/123.jsonl","started_at":1700000000000,"ended_at":1700000060000,"byte_length":312}
+```text
+temp/{session_id}.jsonl
 ```
 
-Manifest appearance means the referenced session file is closed and immutable.
+After appending `session_ended` and closing the file, ingress renames it to:
+
+```text
+sessions/YYYY/MM/DD/T{HHMMSS}-{session_id}.jsonl
+```
+
+The path date and time are the UTC session start time. Appearance under `sessions` means the file is complete and immutable.
