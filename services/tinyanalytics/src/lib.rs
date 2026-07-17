@@ -6,7 +6,6 @@ pub(crate) mod models;
 pub(crate) mod parser;
 pub(crate) mod session;
 pub(crate) mod storage;
-pub(crate) mod worker;
 
 pub use cli::run_from_cli;
 

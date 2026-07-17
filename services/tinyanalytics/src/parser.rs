@@ -19,14 +19,6 @@ pub(crate) fn parse_ingest_event(payload: &[u8]) -> Result<IngestEvent, String> 
 }
 
 pub(crate) fn parse_page_view_event(payload: &[u8]) -> Result<PageViewEvent, String> {
-    if payload.len() >= 16 {
-        parse_page_view_event_with_session(payload)
-    } else {
-        parse_page_view_event_legacy(payload)
-    }
-}
-
-fn parse_page_view_event_with_session(payload: &[u8]) -> Result<PageViewEvent, String> {
     let mut offset = 0usize;
 
     let event_time_millis = read_i64_le(payload, &mut offset)?;
@@ -40,26 +32,7 @@ fn parse_page_view_event_with_session(payload: &[u8]) -> Result<PageViewEvent, S
 
     Ok(PageViewEvent {
         event_time_millis,
-        session_id: Some(session_id),
-        path,
-        referrer,
-    })
-}
-
-fn parse_page_view_event_legacy(payload: &[u8]) -> Result<PageViewEvent, String> {
-    let mut offset = 0usize;
-
-    let event_time_millis = read_i64_le(payload, &mut offset)?;
-    let path = read_utf8_string(payload, &mut offset, 2048, "path")?;
-    let referrer = read_optional_utf8_string(payload, &mut offset, 4096, "referrer")?;
-
-    if offset != payload.len() {
-        return Err("payload has trailing bytes".to_string());
-    }
-
-    Ok(PageViewEvent {
-        event_time_millis,
-        session_id: None,
+        session_id,
         path,
         referrer,
     })

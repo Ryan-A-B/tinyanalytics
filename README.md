@@ -1,93 +1,67 @@
-# tinyanalytics monorepo
+# TinyAnalytics
 
-## Structure
+TinyAnalytics is a small, self-hosted analytics ingress for websites that do not want to send telemetry to a cloud analytics provider.
 
-- `services/tinyanalytics`: Rust backend service (V0)
-- `web/tracker-script`: drop-in browser tracking script
-- `docs`: design and spec documents
+The ingress is intentionally write-only. It stores each completed session as an immutable JSONL file and publishes that file through an append-only manifest. A separate process can periodically compile reporting projections.
 
-## Run service (local)
+## Repository structure
+
+- `services/tinyanalytics`: Rust ingress service
+- `web/tracker-script`: drop-in browser tracker
+- `docs`: storage and API contracts
+
+The latest measured release baseline is in `docs/MEMORY_BENCHMARK.md`.
+
+## Run locally
 
 ```bash
-source "$HOME/.cargo/env"
 cd services/tinyanalytics
-cargo run -- serve
+ANALYTICS_JWT_SECRET=development-secret cargo run -- serve
 ```
 
-## CLI modes
+Endpoints:
+
+- `POST /v0/sessions`: create a session
+- `POST /v0/events`: ingest a binary page view or heartbeat
+
+The former summary routes are no longer served by ingress. Reporting belongs in a separate projection process.
+
+## Configuration
+
+- `ANALYTICS_JWT_SECRET`: required token signing secret
+- `ANALYTICS_HOST`: bind host, default `0.0.0.0`
+- `ANALYTICS_PORT`: bind port, default `9000`
+- `ANALYTICS_DATA_DIR`: storage root, default `./data`
+- `ANALYTICS_MAX_SESSIONS`: active-session pool size, default `32`
+- `ANALYTICS_SESSION_TTL_SECONDS`: inactivity TTL, default and minimum `60`
+
+The browser heartbeat interval is fixed at 20 seconds. Each session channel holds eight commands and each HTTP event body is limited to 1 KiB.
+
+## Storage
+
+Session files use the session's UTC start date:
+
+```text
+data/
+  manifest.jsonl
+  sessions/YYYY/MM/DD/{session_id}.jsonl
+```
+
+Only a completed, closed session file is added to `manifest.jsonl`. The final session record is `session_ended`. Heartbeats update the in-memory `last_activity_at` value but do not add records.
+
+Publication uses successful direct writes followed by file-handle close. It does not call `fsync` or promise recovery from sudden power loss.
+
+Only one ingress process can own a storage root. A second process fails startup while the operating-system lock is held.
+
+## Orphan cleanup
+
+Unexpected process exit can leave unmanifested session files. Cleanup is a separate one-shot command and defaults to the agreed ten-minute grace period:
 
 ```bash
-# Run API server
-cargo run -- serve
-
-# Open interactive token TUI
-cargo run -- tui
+cargo run -- cleanup --data-dir ./data
 ```
 
-Service endpoints:
-
-- `POST /v0/sessions` create session
-- `POST /v0/events` binary ingest for all event types (single route)
-- `GET /v0/summary?bucket=1h&index=0` summary JSON
-- `GET /v0/summary/range?bucket=1h&start_index=-23&end_index=0` summary range JSON
-
-Auth env vars:
-
-- `ANALYTICS_JWT_SECRET` is required and signs/verifies access tokens
-- create/check tokens via `cargo run -- tui`
-
-## Docker (single container)
-
-```bash
-./build.sh
-./run.sh
-```
-
-`./build.sh` defaults to `tinyanalytics:v0`.
-
-`./run.sh` defaults to `tinyanalytics:v0` on port `9000` and mounts:
-
-- `./services/tinyanalytics/data:/app/data`
-
-## Dev stack (backend + example site)
-
-```bash
-# optionally copy and edit .env to overrride for dev
-cp .env.example .env
-./dev.sh
-```
-
-This starts:
-
-- backend API on `http://localhost:9000`
-- example static site on `http://localhost:9201/example-test/index.html`
-
-The dev Compose backend uses the container's internal `/app/data` and does not bind-mount the host `data` directory.
-
-## Summary range API
-
-Examples:
-
-```bash
-# Last 24 hourly buckets
-GET /v0/summary/range?bucket=1h&preset=last_24h&access_token=...
-
-# Buckets since UTC midnight today
-GET /v0/summary/range?bucket=1h&preset=today&access_token=...
-
-# Explicit range
-GET /v0/summary/range?bucket=1h&start_index=-23&end_index=0&access_token=...
-```
-
-Rules:
-
-- `bucket` must be `1h`
-- indices are relative to current hour bucket (`0` is current, `-1` is previous)
-- `start_index <= end_index <= 0`
-
-## Browser install
-
-Use `web/tracker-script/tinyanalytics-v0.autotrack.js` from your site:
+## Browser tracker
 
 ```html
 <script
@@ -95,16 +69,17 @@ Use `web/tracker-script/tinyanalytics-v0.autotrack.js` from your site:
   src="/assets/tinyanalytics-v0.autotrack.js"
   data-endpoint="https://analytics.example.com"
   data-include-referrer="true"
+  data-write-token="YOUR_WRITE_TOKEN"
 ></script>
 ```
 
-## Frontend test page
+The tracker sends a heartbeat every 20 seconds while the page is visible. A session expires after 60 seconds without accepted activity.
 
-Use `web/example-test/index.html` as a manual integration harness.
+## Docker
 
-It:
+```bash
+./build.sh
+ANALYTICS_JWT_SECRET=replace-with-a-long-random-secret ./run.sh
+```
 
-- is now a small multi-page site (`index`, `pricing`, `docs`, `about`)
-- auto-tracks page views on every page load/navigation
-- auto-refreshes `GET /v0/summary?bucket=1h&index=0` and displays JSON output
-- expects tokens in page placeholders (`REPLACE_WITH_READ_TOKEN`, `REPLACE_WITH_WRITE_TOKEN`)
+The container stores data under `/app/data`.

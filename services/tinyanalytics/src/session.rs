@@ -1,210 +1,469 @@
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use rand::random;
+use serde::Serialize;
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::{mpsc, oneshot, Notify};
+use tokio::time::{Instant, Sleep};
 
 use crate::models::{
-    CreateSessionOutput, CurrentBucketState, HashLenKey, KeepAliveEvent, KeepAliveOutput, SessionSlot,
-    SessionStore, TouchSessionOutput,
+    CreateSessionOutput, KeepAliveEvent, KeepAliveOutput, PageViewEvent,
 };
+use crate::storage::{now_utc_millis, ManifestEntry, SessionJournal, StorageHandle};
 
-pub(crate) fn new_session_store(max_sessions: usize, ttl_millis: i64) -> SessionStore {
-    let mut slots = Vec::with_capacity(max_sessions);
-    let mut free_slot_indices = Vec::with_capacity(max_sessions);
-    for slot_index in 0..max_sessions {
-        slots.push(SessionSlot {
-            in_use: false,
-            session_id: 0,
-            started_at_millis: 0,
-            last_seen_millis: 0,
-            expires_at_millis: 0,
-            page_view_count: 0,
-            visit_counted: false,
-            entry_page_key: None,
-            entry_referrer_key: None,
+const SESSION_CHANNEL_CAPACITY: usize = 8;
+const SCHEMA_VERSION: u8 = 1;
+const MAX_SAFE_JAVASCRIPT_INTEGER: u64 = (1u64 << 53) - 1;
+
+#[derive(Clone)]
+pub(crate) struct SessionRegistry {
+    inner: Arc<RegistryInner>,
+}
+
+struct RegistryInner {
+    state: Mutex<RegistryState>,
+    storage: StorageHandle,
+    ttl: Duration,
+    heartbeat_interval: Duration,
+    session_closed: Notify,
+}
+
+struct RegistryState {
+    accepting: bool,
+    max_sessions: usize,
+    active_slots: usize,
+    sessions: HashMap<u64, mpsc::Sender<SessionCommand>>,
+}
+
+enum SessionCommand {
+    PageView {
+        event: PageViewEvent,
+        respond_to: oneshot::Sender<Result<(), String>>,
+    },
+    Ping {
+        event: KeepAliveEvent,
+        respond_to: oneshot::Sender<Result<KeepAliveOutput, String>>,
+    },
+    Shutdown,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum CreateSessionError {
+    Capacity,
+    Unavailable,
+    IdGeneration,
+    Storage(String),
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum RouteError {
+    NotFound,
+    Full,
+    Failed(String),
+}
+
+#[derive(Serialize)]
+struct PageViewRecord<'a> {
+    schema_version: u8,
+    #[serde(rename = "type")]
+    record_type: &'static str,
+    event_time: i64,
+    ingestion_sequence: u64,
+    path: &'a str,
+    referrer: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct SessionEndedRecord {
+    schema_version: u8,
+    #[serde(rename = "type")]
+    record_type: &'static str,
+    event_time: i64,
+    ingestion_sequence: u64,
+    last_activity_at: i64,
+    ended_at: i64,
+    reason: &'static str,
+}
+
+impl SessionRegistry {
+    pub(crate) fn new(
+        max_sessions: usize,
+        ttl: Duration,
+        heartbeat_interval: Duration,
+        storage: StorageHandle,
+    ) -> Result<Self, String> {
+        if max_sessions == 0 {
+            return Err("ANALYTICS_MAX_SESSIONS must be greater than zero".to_string());
+        }
+        if ttl.is_zero() {
+            return Err("ANALYTICS_SESSION_TTL_SECONDS must be greater than zero".to_string());
+        }
+        let _ = max_sessions
+            .checked_mul(crate::storage::SESSION_BUFFER_CAPACITY)
+            .ok_or_else(|| "configured session pool is too large".to_string())?;
+
+        Ok(Self {
+            inner: Arc::new(RegistryInner {
+                state: Mutex::new(RegistryState {
+                    accepting: true,
+                    max_sessions,
+                    active_slots: 0,
+                    sessions: HashMap::with_capacity(max_sessions),
+                }),
+                storage,
+                ttl,
+                heartbeat_interval,
+                session_closed: Notify::new(),
+            }),
+        })
+    }
+
+    pub(crate) fn create_session(
+        &self,
+        started_at_millis: i64,
+    ) -> Result<CreateSessionOutput, CreateSessionError> {
+        let mut state = self.inner.state.lock().unwrap_or_else(|error| error.into_inner());
+        if !state.accepting {
+            return Err(CreateSessionError::Unavailable);
+        }
+        if state.active_slots >= state.max_sessions {
+            return Err(CreateSessionError::Capacity);
+        }
+
+        let session_id = generate_session_id(&state.sessions).ok_or(CreateSessionError::IdGeneration)?;
+        let journal = self
+            .inner
+            .storage
+            .create_journal(session_id, started_at_millis)
+            .map_err(CreateSessionError::Storage)?;
+        let (sender, receiver) = mpsc::channel(SESSION_CHANNEL_CAPACITY);
+        state.sessions.insert(session_id, sender);
+        state.active_slots = state.active_slots.saturating_add(1);
+        drop(state);
+
+        let registry = self.clone();
+        let storage = self.inner.storage.clone();
+        let ttl = self.inner.ttl;
+        tokio::spawn(async move {
+            if let Err(error) = run_session_owner(
+                session_id,
+                started_at_millis,
+                ttl,
+                journal,
+                storage,
+                registry.clone(),
+                receiver,
+            )
+            .await
+            {
+                eprintln!("session {session_id} abandoned: {error}");
+            }
+            registry.release(session_id);
         });
-        free_slot_indices.push(slot_index);
+
+        Ok(CreateSessionOutput {
+            session_id,
+            expires_at_millis: started_at_millis.saturating_add(duration_millis_i64(ttl)),
+            ttl_seconds: ttl.as_secs().min(i64::MAX as u64) as i64,
+            heartbeat_interval_seconds: self
+                .inner
+                .heartbeat_interval
+                .as_secs()
+                .min(i64::MAX as u64) as i64,
+        })
     }
 
-    SessionStore {
-        ttl_millis,
-        slots,
-        free_slot_indices,
-        session_to_slot_index: HashMap::with_capacity(max_sessions),
+    pub(crate) async fn ingest_page_view(&self, event: PageViewEvent) -> Result<(), RouteError> {
+        let sender = self.sender_for(event.session_id)?;
+        let (respond_sender, respond_receiver) = oneshot::channel();
+        match sender.try_send(SessionCommand::PageView {
+            event,
+            respond_to: respond_sender,
+        }) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => return Err(RouteError::Full),
+            Err(TrySendError::Closed(_)) => return Err(RouteError::NotFound),
+        }
+        respond_receiver
+            .await
+            .map_err(|_| RouteError::NotFound)?
+            .map_err(RouteError::Failed)
+    }
+
+    pub(crate) async fn keep_alive(
+        &self,
+        event: KeepAliveEvent,
+    ) -> Result<KeepAliveOutput, RouteError> {
+        let sender = self.sender_for(event.session_id)?;
+        let (respond_sender, respond_receiver) = oneshot::channel();
+        match sender.try_send(SessionCommand::Ping {
+            event,
+            respond_to: respond_sender,
+        }) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => return Err(RouteError::Full),
+            Err(TrySendError::Closed(_)) => return Err(RouteError::NotFound),
+        }
+        respond_receiver
+            .await
+            .map_err(|_| RouteError::NotFound)?
+            .map_err(RouteError::Failed)
+    }
+
+    pub(crate) async fn shutdown(&self, timeout: Duration) -> Result<(), String> {
+        let shutdown = async {
+            let senders = {
+                let mut state = self.inner.state.lock().unwrap_or_else(|error| error.into_inner());
+                state.accepting = false;
+                state.sessions.values().cloned().collect::<Vec<_>>()
+            };
+
+            for sender in senders {
+                let _ = sender.send(SessionCommand::Shutdown).await;
+            }
+
+            loop {
+                let notified = self.inner.session_closed.notified();
+                let is_empty = self
+                    .inner
+                    .state
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .active_slots
+                    == 0;
+                if is_empty {
+                    return;
+                }
+                notified.await;
+            }
+        };
+
+        tokio::time::timeout(timeout, shutdown)
+            .await
+            .map_err(|_| "timed out closing active sessions".to_string())
+    }
+
+    fn sender_for(&self, session_id: u64) -> Result<mpsc::Sender<SessionCommand>, RouteError> {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .sessions
+            .get(&session_id)
+            .cloned()
+            .ok_or(RouteError::NotFound)
+    }
+
+    fn prevent_routing(&self, session_id: u64) {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .sessions
+            .remove(&session_id);
+    }
+
+    fn release(&self, session_id: u64) {
+        let mut state = self.inner.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.sessions.remove(&session_id);
+        state.active_slots = state.active_slots.saturating_sub(1);
+        drop(state);
+        self.inner.session_closed.notify_waiters();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_count(&self) -> usize {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .active_slots
     }
 }
 
-pub(crate) fn create_session(
-    _current_bucket_state: &mut CurrentBucketState,
-    session_store: &mut SessionStore,
-    event_time_millis: i64,
-) -> Result<CreateSessionOutput, String> {
-    let free_slot_index = match session_store.free_slot_indices.pop() {
-        Some(value) => value,
-        None => return Err("session capacity reached".to_string()),
-    };
+async fn run_session_owner(
+    session_id: u64,
+    started_at_millis: i64,
+    ttl: Duration,
+    mut journal: SessionJournal,
+    storage: StorageHandle,
+    registry: SessionRegistry,
+    mut receiver: mpsc::Receiver<SessionCommand>,
+) -> Result<(), String> {
+    let mut last_activity_at = started_at_millis;
+    let mut sequence = 0u64;
+    let mut timer = Box::pin(tokio::time::sleep(ttl));
+    let close_reason;
 
-    let mut session_id = 0u64;
+    loop {
+        tokio::select! {
+            command = receiver.recv() => {
+                match command {
+                    Some(SessionCommand::Shutdown) | None => {
+                        close_reason = "shutdown";
+                        break;
+                    }
+                    Some(command) => {
+                        match accept_command(
+                            command,
+                            session_id,
+                            ttl,
+                            &mut journal,
+                            &mut sequence,
+                            &mut last_activity_at,
+                        ) {
+                            Ok(()) => reset_timer(&mut timer, ttl),
+                            Err(error) => {
+                                registry.prevent_routing(session_id);
+                                receiver.close();
+                                fail_pending_commands(&mut receiver, &error).await;
+                                return Err(error);
+                            }
+                        }
+                    }
+                }
+            }
+            _ = &mut timer => {
+                close_reason = "ttl";
+                break;
+            }
+        }
+    }
+
+    registry.prevent_routing(session_id);
+    receiver.close();
+    while let Some(command) = receiver.recv().await {
+        if matches!(command, SessionCommand::Shutdown) {
+            continue;
+        }
+        if let Err(error) = accept_command(
+            command,
+            session_id,
+            ttl,
+            &mut journal,
+            &mut sequence,
+            &mut last_activity_at,
+        ) {
+            fail_pending_commands(&mut receiver, &error).await;
+            return Err(error);
+        }
+    }
+
+    let ended_at = now_utc_millis();
+    sequence = sequence.saturating_add(1);
+    journal.append_record(&SessionEndedRecord {
+        schema_version: SCHEMA_VERSION,
+        record_type: "session_ended",
+        event_time: ended_at,
+        ingestion_sequence: sequence,
+        last_activity_at,
+        ended_at,
+        reason: close_reason,
+    })?;
+    let (relative_path, byte_length) = journal.finish()?;
+    storage
+        .publish(ManifestEntry {
+            schema_version: SCHEMA_VERSION,
+            session_id,
+            relative_path,
+            started_at: started_at_millis,
+            ended_at,
+            byte_length,
+        })
+        .await
+}
+
+fn accept_command(
+    command: SessionCommand,
+    session_id: u64,
+    ttl: Duration,
+    journal: &mut SessionJournal,
+    sequence: &mut u64,
+    last_activity_at: &mut i64,
+) -> Result<(), String> {
+    let accepted_at = now_utc_millis();
+    match command {
+        SessionCommand::PageView { event, respond_to } => {
+            *sequence = sequence.saturating_add(1);
+            let result = journal.append_record(&PageViewRecord {
+                schema_version: SCHEMA_VERSION,
+                record_type: "page_view",
+                event_time: event.event_time_millis,
+                ingestion_sequence: *sequence,
+                path: &event.path,
+                referrer: event.referrer.as_deref(),
+            });
+            if result.is_ok() {
+                *last_activity_at = accepted_at;
+            }
+            let response_result = result.clone();
+            let _ = respond_to.send(response_result);
+            result
+        }
+        SessionCommand::Ping { event, respond_to } => {
+            let _client_event_time = event.event_time_millis;
+            *last_activity_at = accepted_at;
+            let output = KeepAliveOutput {
+                session_id,
+                expires_at_millis: accepted_at.saturating_add(duration_millis_i64(ttl)),
+            };
+            let _ = respond_to.send(Ok(output));
+            Ok(())
+        }
+        SessionCommand::Shutdown => Ok(()),
+    }
+}
+
+async fn fail_pending_commands(receiver: &mut mpsc::Receiver<SessionCommand>, error: &str) {
+    while let Some(command) = receiver.recv().await {
+        match command {
+            SessionCommand::PageView { respond_to, .. } => {
+                let _ = respond_to.send(Err(error.to_string()));
+            }
+            SessionCommand::Ping { respond_to, .. } => {
+                let _ = respond_to.send(Err(error.to_string()));
+            }
+            SessionCommand::Shutdown => {}
+        }
+    }
+}
+
+fn reset_timer(timer: &mut std::pin::Pin<Box<Sleep>>, ttl: Duration) {
+    timer.as_mut().reset(Instant::now() + ttl);
+}
+
+fn generate_session_id(sessions: &HashMap<u64, mpsc::Sender<SessionCommand>>) -> Option<u64> {
     for _ in 0..8 {
-        let candidate = random::<u64>() & ((1u64 << 53) - 1);
-        if candidate != 0 && !session_store.session_to_slot_index.contains_key(&candidate) {
-            session_id = candidate;
-            break;
+        let candidate = random::<u64>() & MAX_SAFE_JAVASCRIPT_INTEGER;
+        if candidate != 0 && !sessions.contains_key(&candidate) {
+            return Some(candidate);
         }
     }
-    if session_id == 0 {
-        session_store.free_slot_indices.push(free_slot_index);
-        return Err("failed generating session id".to_string());
-    }
-
-    let expires_at_millis = event_time_millis.saturating_add(session_store.ttl_millis);
-    let slot = &mut session_store.slots[free_slot_index];
-    slot.in_use = true;
-    slot.session_id = session_id;
-    slot.started_at_millis = event_time_millis;
-    slot.last_seen_millis = event_time_millis;
-    slot.expires_at_millis = expires_at_millis;
-    slot.page_view_count = 0;
-
-    session_store
-        .session_to_slot_index
-        .insert(session_id, free_slot_index);
-
-    Ok(CreateSessionOutput {
-        session_id,
-        expires_at_millis,
-        ttl_seconds: session_store.ttl_millis / 1000,
-        heartbeat_interval_seconds: 5,
-    })
+    None
 }
 
-pub(crate) fn keepalive_session(
-    session_store: &mut SessionStore,
-    event: KeepAliveEvent,
-) -> Result<KeepAliveOutput, String> {
-    let _ = touch_session(
-        session_store,
-        event.session_id,
-        event.event_time_millis,
-        false,
-        None,
-        None,
-    )?;
-
-    let slot_index = match session_store.session_to_slot_index.get(&event.session_id) {
-        Some(value) => *value,
-        None => return Err("session not found".to_string()),
-    };
-    let slot = &session_store.slots[slot_index];
-
-    Ok(KeepAliveOutput {
-        session_id: slot.session_id,
-        expires_at_millis: slot.expires_at_millis,
-    })
+fn duration_millis_i64(duration: Duration) -> i64 {
+    duration.as_millis().min(i64::MAX as u128) as i64
 }
 
-pub(crate) fn touch_session(
-    session_store: &mut SessionStore,
-    session_id: u64,
-    event_time_millis: i64,
-    increment_page_view: bool,
-    entry_page_key: Option<HashLenKey>,
-    entry_referrer_key: Option<HashLenKey>,
-) -> Result<TouchSessionOutput, String> {
-    let slot_index = match session_store.session_to_slot_index.get(&session_id) {
-        Some(value) => *value,
-        None => return Err("session not found".to_string()),
-    };
+#[cfg(test)]
+mod tests {
+    use super::{SessionCommand, SESSION_CHANNEL_CAPACITY};
+    use tokio::sync::mpsc::error::TrySendError;
 
-    let slot = &mut session_store.slots[slot_index];
-    if event_time_millis > slot.expires_at_millis {
-        return Err("session expired".to_string());
-    }
-
-    if event_time_millis > slot.last_seen_millis {
-        slot.last_seen_millis = event_time_millis;
-    }
-    slot.expires_at_millis = slot.last_seen_millis.saturating_add(session_store.ttl_millis);
-    let mut output = TouchSessionOutput {
-        new_visit_counted: false,
-        entry_page_key: None,
-        entry_referrer_key: None,
-    };
-
-    if increment_page_view {
-        if !slot.visit_counted {
-            slot.visit_counted = true;
-            slot.entry_page_key = entry_page_key;
-            slot.entry_referrer_key = entry_referrer_key;
-            output.new_visit_counted = true;
-            output.entry_page_key = entry_page_key;
-            output.entry_referrer_key = entry_referrer_key;
+    #[test]
+    fn session_channel_accepts_eight_commands_and_rejects_the_ninth() {
+        let (sender, _receiver) = tokio::sync::mpsc::channel(SESSION_CHANNEL_CAPACITY);
+        for _ in 0..SESSION_CHANNEL_CAPACITY {
+            sender
+                .try_send(SessionCommand::Shutdown)
+                .expect("first eight commands should fit");
         }
-        slot.page_view_count = slot.page_view_count.saturating_add(1);
+        assert!(matches!(
+            sender.try_send(SessionCommand::Shutdown),
+            Err(TrySendError::Full(_))
+        ));
     }
-
-    Ok(output)
-}
-
-pub(crate) fn expire_sessions(
-    current_bucket_state: &mut CurrentBucketState,
-    session_store: &mut SessionStore,
-    now_millis: i64,
-) -> Result<(), String> {
-    let mut expired_session_ids = Vec::new();
-    for (session_id, slot_index) in &session_store.session_to_slot_index {
-        let slot = &session_store.slots[*slot_index];
-        if slot.in_use && slot.expires_at_millis <= now_millis {
-            expired_session_ids.push(*session_id);
-        }
-    }
-
-    for session_id in expired_session_ids {
-        finalize_session(current_bucket_state, session_store, session_id)?;
-    }
-
-    Ok(())
-}
-
-pub(crate) fn finalize_session(
-    current_bucket_state: &mut CurrentBucketState,
-    session_store: &mut SessionStore,
-    session_id: u64,
-) -> Result<(), String> {
-    let slot_index = match session_store.session_to_slot_index.remove(&session_id) {
-        Some(value) => value,
-        None => return Ok(()),
-    };
-
-    let slot = &mut session_store.slots[slot_index];
-    if !slot.in_use {
-        session_store.free_slot_indices.push(slot_index);
-        return Ok(());
-    }
-
-    let session_duration_seconds = ((slot.last_seen_millis.saturating_sub(slot.started_at_millis)) / 1000)
-        .max(0)
-        .min(u16::MAX as i64) as u64;
-    let is_bounce = slot.page_view_count <= 1;
-    if slot.visit_counted {
-        current_bucket_state.completed_visits = current_bucket_state.completed_visits.saturating_add(1);
-        current_bucket_state.total_visit_duration_seconds = current_bucket_state
-            .total_visit_duration_seconds
-            .saturating_add(session_duration_seconds);
-        if is_bounce {
-            current_bucket_state.bounce_visits = current_bucket_state.bounce_visits.saturating_add(1);
-        }
-    }
-
-    slot.in_use = false;
-    slot.session_id = 0;
-    slot.started_at_millis = 0;
-    slot.last_seen_millis = 0;
-    slot.expires_at_millis = 0;
-    slot.page_view_count = 0;
-    slot.visit_counted = false;
-    slot.entry_page_key = None;
-    slot.entry_referrer_key = None;
-    session_store.free_slot_indices.push(slot_index);
-
-    Ok(())
 }

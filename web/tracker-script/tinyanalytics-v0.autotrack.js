@@ -4,7 +4,7 @@
   var endpointBase = "";
   var includeReferrer = true;
   var debug = false;
-  var heartbeatIntervalMillis = 5000;
+  var heartbeatIntervalMillis = 20000;
   var writeToken = "";
 
   if (typeof window.TINYANALYTICS_ENDPOINT === "string" && window.TINYANALYTICS_ENDPOINT.length > 0) {
@@ -130,7 +130,11 @@
     offset += 2;
     payload.set(referrerBytes, offset);
 
-    return wrapEventPayload(EVENT_TYPE_PAGE_VIEW, payload);
+    var wrapped = wrapEventPayload(EVENT_TYPE_PAGE_VIEW, payload);
+    if (wrapped.length > 1024) {
+      throw new Error("event payload exceeds 1 KiB");
+    }
+    return wrapped;
   }
 
   function encodeKeepalivePayload(eventTimeMillis, sessionIdValue) {
@@ -230,6 +234,9 @@
     }
     sessionId = BigInt(body.session_id);
     sessionExpiresAtMillis = Number(body.expires_at_millis || 0);
+    if (typeof body.heartbeat_interval_seconds === "number" && body.heartbeat_interval_seconds > 0) {
+      heartbeatIntervalMillis = body.heartbeat_interval_seconds * 1000;
+    }
     persistSession();
     logInfo("[tinyanalytics] session created", body.session_id);
   }
@@ -273,6 +280,10 @@
   function scheduleKeepalive() {
     if (keepaliveTimer !== null) {
       clearInterval(keepaliveTimer);
+      keepaliveTimer = null;
+    }
+    if (document.visibilityState !== "visible") {
+      return;
     }
     void sendKeepalive().catch(function (error) {
       logWarn("[tinyanalytics] initial keepalive error", error);
@@ -353,6 +364,7 @@
       }
       trackPageView();
       scheduleKeepalive();
+      document.addEventListener("visibilitychange", scheduleKeepalive);
       window.addEventListener("popstate", trackPageView);
       window.addEventListener("hashchange", trackPageView);
       patchHistoryMethod("pushState");
