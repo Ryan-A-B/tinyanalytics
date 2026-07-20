@@ -2,7 +2,7 @@
 
 TinyAnalytics is a small, self-hosted analytics ingress for websites that do not want to send telemetry to a cloud analytics provider.
 
-The ingress is intentionally write-only. It stores each completed session as an immutable JSONL file and publishes it by moving it from a temporary directory into a date-partitioned session directory. A separate process can periodically compile reporting projections.
+The ingress is intentionally write-only. It stores each completed session as one immutable binary object block and publishes it by moving it from a temporary directory into a date-partitioned session directory. A separate process can periodically compile reporting projections.
 
 ## Repository structure
 
@@ -22,7 +22,8 @@ ANALYTICS_JWT_SECRET=development-secret cargo run -- serve
 Endpoints:
 
 - `POST /sessions`: create a session
-- `POST /sessions/{session_id}/events`: append a binary page view or heartbeat to a session
+- `POST /sessions/{session_id}/events`: append a binary page view to a session
+- `POST /sessions/{session_id}/ping`: renew a session without appending an event
 
 The former summary routes are no longer served by ingress. Reporting belongs in a separate projection process.
 
@@ -37,7 +38,7 @@ The former summary routes are no longer served by ingress. Reporting belongs in 
 
 The browser heartbeat interval is fixed at 20 seconds. Each session channel holds eight commands and each HTTP event body is limited to 1 KiB.
 
-Binary event bodies use Avro-style primitive encodings without an embedded or published schema: zig-zag variable-length `int` and `long` values, and UTF-8 strings prefixed by a `long` byte length.
+Binary event bodies use Avro-style primitive encodings without an embedded or published schema: zig-zag variable-length `int` and `long` values, and UTF-8 strings prefixed by a `long` byte length. A page view is `long timestamp`, `int type` (currently `0`), `string path`, then `string referrer`. An empty referrer means no referrer.
 
 ## Storage
 
@@ -45,13 +46,14 @@ Session files use the session's UTC start date:
 
 ```text
 data/
-  temp/{session_id}.jsonl
-  sessions/YYYY/MM/DD/T{HHMMSS}-{session_id}.jsonl
+  temp/{session_id}.events
+  temp/{session_id}.block
+  sessions/YYYY/MM/DD/T{HHMMSS}-{session_id}.avro
 ```
 
-The partition and filename time use the session's UTC start time. A session begins with `session_started` and ends with `session_ended`. Heartbeats update the in-memory `last_activity_at` value but do not add records.
+The partition and filename time use the session's UTC start time. The `.avro` suffix denotes Avro-style binary primitives; these files are not Avro Object Container Files and contain no embedded schema.
 
-Active spill files remain under `temp`. After the final record is written and the file handle is closed, the file is atomically renamed into `sessions`. Directory membership is therefore the publication contract: every file under `sessions` is complete and immutable.
+Each completed file contains `long object_count`, `long payload_size`, then the accepted event bodies concatenated byte-for-byte. Ingress validates each incoming body and retains those same bytes, so publication does not re-encode events. At close, ingress writes the two-value header to a temporary block, copies the active event spool behind it, closes the file, and atomically renames it into `sessions`. Directory membership is therefore the publication contract: every file under `sessions` is complete and immutable.
 
 Publication uses successful direct writes followed by file-handle close. It does not call `fsync` or promise recovery from sudden power loss.
 

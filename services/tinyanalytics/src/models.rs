@@ -12,26 +12,6 @@ pub(crate) struct AppState {
     pub(crate) auth_config: AuthConfig,
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct PageViewEvent {
-    pub(crate) event_time_millis: i64,
-    pub(crate) session_id: u64,
-    pub(crate) path: String,
-    pub(crate) referrer: Option<String>,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct KeepAliveEvent {
-    pub(crate) event_time_millis: i64,
-    pub(crate) session_id: u64,
-}
-
-#[derive(Debug)]
-pub(crate) enum IngestEvent {
-    PageView(PageViewEvent),
-    KeepAlive(KeepAliveEvent),
-}
-
 #[derive(Serialize)]
 pub(crate) struct SessionCreateResponse {
     pub(crate) session_id: u64,

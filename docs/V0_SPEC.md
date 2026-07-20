@@ -37,61 +37,58 @@ The binary body loosely follows Avro primitive encoding without publishing or em
 - `int` and `long` values use variable-length zig-zag encoding.
 - A string is UTF-8 bytes prefixed by its byte length encoded as a `long`.
 
-The first value is an `int` event type:
+Every event starts with:
 
-- `1`: page view
-- `2`: heartbeat
+1. `event_time_millis: long`
+2. `type: int`, representing an Avro-style union branch
 
-Page-view fields:
+The only current branch is page view at index `0`. Its record fields are:
 
-1. `event_type: int`
-2. `event_time_millis: long`
-3. `path: string`
-4. `referrer: string`; an empty string means no referrer
+1. `path: string`
+2. `referrer: string`; an empty string means no referrer
 
-Heartbeat fields:
+The session ID comes from the request path and is not repeated in the body. Ingress validates the body in place and enqueues the original bytes. A valid page view returns `202`.
 
-1. `event_type: int`
-2. `event_time_millis: long`
+### Keep session alive
 
-The session ID comes from the request path and is not repeated in either binary event body.
-
-Page views return `202`. Heartbeats return the session ID and renewed expiry.
-
-## Persistent records
-
-The first line is a session-started record:
-
-```json
-{"schema_version":1,"type":"session_started","event_time":1700000000000,"ingestion_sequence":0,"session_id":123,"started_at":1700000000000}
+```text
+POST /sessions/{session_id}/ping
 ```
 
-Example page view:
+The request has an empty body. An accepted ping renews the server-side inactivity deadline and returns the session ID and renewed expiry. It does not add an object to the completed file.
 
-```json
-{"schema_version":1,"type":"page_view","event_time":1700000000000,"ingestion_sequence":1,"path":"/pricing","referrer":"https://example.com"}
-```
+## Completed session block
 
-The last line is always a session-ended record:
+Each completed session is one binary block:
 
-```json
-{"schema_version":1,"type":"session_ended","event_time":1700000060000,"ingestion_sequence":2,"last_activity_at":1700000000000,"ended_at":1700000060000,"reason":"ttl"}
-```
+1. `object_count: long`
+2. `payload_size: long`
+3. `objects: payload_size bytes`
 
-Heartbeats never become persistent records.
+The payload is the accepted event bodies concatenated byte-for-byte in acceptance order. Because each event is self-delimiting under the implicit field contract, a reader can decode exactly `object_count` objects and verify that it consumed `payload_size` bytes.
+
+The `.avro` suffix indicates Avro-style primitive encoding. The file is not an Avro Object Container File: it has no magic bytes, embedded schema, codec, or synchronization marker.
+
+There are no persisted session-started or session-ended objects. The final path retains the server-side session start time; ping activity and the exact close time are not persisted.
 
 ## Publication
 
-Active and spilled sessions use:
+Raw active event bytes spill to:
 
 ```text
-temp/{session_id}.jsonl
+temp/{session_id}.events
 ```
 
-After appending `session_ended` and closing the file, ingress renames it to:
+At close, ingress writes the header and raw payload to:
 
 ```text
-sessions/YYYY/MM/DD/T{HHMMSS}-{session_id}.jsonl
+temp/{session_id}.block
+```
+
+After closing that file, ingress renames it to:
+
+```text
+sessions/YYYY/MM/DD/T{HHMMSS}-{session_id}.avro
 ```
 
 The path date and time are the UTC session start time. Appearance under `sessions` means the file is complete and immutable.

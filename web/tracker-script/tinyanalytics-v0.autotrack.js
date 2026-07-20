@@ -45,8 +45,7 @@
   var lastTrackedPath = "";
   var textEncoder = new TextEncoder();
   var keepaliveTimer = null;
-  var EVENT_TYPE_PAGE_VIEW = 1;
-  var EVENT_TYPE_KEEPALIVE = 2;
+  var EVENT_TYPE_PAGE_VIEW = 0;
 
   function logInfo() {
     if (debug) {
@@ -70,6 +69,10 @@
 
   function eventEndpointPath(sessionIdValue) {
     return withWriteToken(endpointBase + "/sessions/" + sessionIdValue.toString() + "/events");
+  }
+
+  function pingEndpointPath(sessionIdValue) {
+    return withWriteToken(endpointBase + "/sessions/" + sessionIdValue.toString() + "/ping");
   }
 
   function sessionEndpointPath() {
@@ -109,25 +112,17 @@
 
     var payload = concatenateBytes([
       encodeLong(BigInt(eventTimeMillis)),
+      encodeLong(BigInt(EVENT_TYPE_PAGE_VIEW)),
       encodeLong(BigInt(pathBytes.length)),
       pathBytes,
       encodeLong(BigInt(referrerBytes.length)),
       referrerBytes,
     ]);
 
-    var wrapped = wrapEventPayload(EVENT_TYPE_PAGE_VIEW, payload);
-    if (wrapped.length > 1024) {
+    if (payload.length > 1024) {
       throw new Error("event payload exceeds 1 KiB");
     }
-    return wrapped;
-  }
-
-  function encodeKeepalivePayload(eventTimeMillis) {
-    return wrapEventPayload(EVENT_TYPE_KEEPALIVE, encodeLong(BigInt(eventTimeMillis)));
-  }
-
-  function wrapEventPayload(eventType, payload) {
-    return concatenateBytes([encodeLong(BigInt(eventType)), payload]);
+    return payload;
   }
 
   function encodeLong(value) {
@@ -275,8 +270,7 @@
     if (sessionId === 0n) {
       return Promise.resolve({ ok: false, status: 410 });
     }
-    var payload = encodeKeepalivePayload(nowMillis());
-    return sendBinary(eventEndpointPath(sessionId), payload, false);
+    return sendBinary(pingEndpointPath(sessionId), new Uint8Array(0), false);
   }
 
   function scheduleKeepalive() {

@@ -2,19 +2,16 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use axum::body::Bytes;
 use rand::random;
-use serde::Serialize;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::time::{Instant, Sleep};
 
-use crate::models::{
-    CreateSessionOutput, KeepAliveEvent, KeepAliveOutput, PageViewEvent,
-};
+use crate::models::{CreateSessionOutput, KeepAliveOutput};
 use crate::storage::{now_utc_millis, SessionJournal, StorageHandle};
 
 const SESSION_CHANNEL_CAPACITY: usize = 8;
-const SCHEMA_VERSION: u8 = 1;
 const MAX_SAFE_JAVASCRIPT_INTEGER: u64 = (1u64 << 53) - 1;
 
 #[derive(Clone)]
@@ -38,12 +35,11 @@ struct RegistryState {
 }
 
 enum SessionCommand {
-    PageView {
-        event: PageViewEvent,
+    Event {
+        encoded: Bytes,
         respond_to: oneshot::Sender<Result<(), String>>,
     },
     Ping {
-        event: KeepAliveEvent,
         respond_to: oneshot::Sender<Result<KeepAliveOutput, String>>,
     },
     Shutdown,
@@ -62,40 +58,6 @@ pub(crate) enum RouteError {
     NotFound,
     Full,
     Failed(String),
-}
-
-#[derive(Serialize)]
-struct SessionStartedRecord {
-    schema_version: u8,
-    #[serde(rename = "type")]
-    record_type: &'static str,
-    event_time: i64,
-    ingestion_sequence: u64,
-    session_id: u64,
-    started_at: i64,
-}
-
-#[derive(Serialize)]
-struct PageViewRecord<'a> {
-    schema_version: u8,
-    #[serde(rename = "type")]
-    record_type: &'static str,
-    event_time: i64,
-    ingestion_sequence: u64,
-    path: &'a str,
-    referrer: Option<&'a str>,
-}
-
-#[derive(Serialize)]
-struct SessionEndedRecord {
-    schema_version: u8,
-    #[serde(rename = "type")]
-    record_type: &'static str,
-    event_time: i64,
-    ingestion_sequence: u64,
-    last_activity_at: i64,
-    ended_at: i64,
-    reason: &'static str,
 }
 
 impl SessionRegistry {
@@ -157,15 +119,8 @@ impl SessionRegistry {
         let registry = self.clone();
         let ttl = self.inner.ttl;
         tokio::spawn(async move {
-            if let Err(error) = run_session_owner(
-                session_id,
-                started_at_millis,
-                ttl,
-                journal,
-                registry.clone(),
-                receiver,
-            )
-            .await
+            if let Err(error) =
+                run_session_owner(session_id, ttl, journal, registry.clone(), receiver).await
             {
                 eprintln!("session {session_id} abandoned: {error}");
             }
@@ -184,11 +139,15 @@ impl SessionRegistry {
         })
     }
 
-    pub(crate) async fn ingest_page_view(&self, event: PageViewEvent) -> Result<(), RouteError> {
-        let sender = self.sender_for(event.session_id)?;
+    pub(crate) async fn ingest_event(
+        &self,
+        session_id: u64,
+        encoded: Bytes,
+    ) -> Result<(), RouteError> {
+        let sender = self.sender_for(session_id)?;
         let (respond_sender, respond_receiver) = oneshot::channel();
-        match sender.try_send(SessionCommand::PageView {
-            event,
+        match sender.try_send(SessionCommand::Event {
+            encoded,
             respond_to: respond_sender,
         }) {
             Ok(()) => {}
@@ -201,14 +160,10 @@ impl SessionRegistry {
             .map_err(RouteError::Failed)
     }
 
-    pub(crate) async fn keep_alive(
-        &self,
-        event: KeepAliveEvent,
-    ) -> Result<KeepAliveOutput, RouteError> {
-        let sender = self.sender_for(event.session_id)?;
+    pub(crate) async fn keep_alive(&self, session_id: u64) -> Result<KeepAliveOutput, RouteError> {
+        let sender = self.sender_for(session_id)?;
         let (respond_sender, respond_receiver) = oneshot::channel();
         match sender.try_send(SessionCommand::Ping {
-            event,
             respond_to: respond_sender,
         }) {
             Ok(()) => {}
@@ -294,42 +249,22 @@ impl SessionRegistry {
 
 async fn run_session_owner(
     session_id: u64,
-    started_at_millis: i64,
     ttl: Duration,
     mut journal: SessionJournal,
     registry: SessionRegistry,
     mut receiver: mpsc::Receiver<SessionCommand>,
 ) -> Result<(), String> {
-    let mut last_activity_at = started_at_millis;
-    let mut sequence = 0u64;
-    journal.append_record(&SessionStartedRecord {
-        schema_version: SCHEMA_VERSION,
-        record_type: "session_started",
-        event_time: started_at_millis,
-        ingestion_sequence: sequence,
-        session_id,
-        started_at: started_at_millis,
-    })?;
     let mut timer = Box::pin(tokio::time::sleep(ttl));
-    let close_reason;
 
     loop {
         tokio::select! {
             command = receiver.recv() => {
                 match command {
                     Some(SessionCommand::Shutdown) | None => {
-                        close_reason = "shutdown";
                         break;
                     }
                     Some(command) => {
-                        match accept_command(
-                            command,
-                            session_id,
-                            ttl,
-                            &mut journal,
-                            &mut sequence,
-                            &mut last_activity_at,
-                        ) {
+                        match accept_command(command, session_id, ttl, &mut journal) {
                             Ok(()) => reset_timer(&mut timer, ttl),
                             Err(error) => {
                                 registry.prevent_routing(session_id);
@@ -342,7 +277,6 @@ async fn run_session_owner(
                 }
             }
             _ = &mut timer => {
-                close_reason = "ttl";
                 break;
             }
         }
@@ -354,30 +288,12 @@ async fn run_session_owner(
         if matches!(command, SessionCommand::Shutdown) {
             continue;
         }
-        if let Err(error) = accept_command(
-            command,
-            session_id,
-            ttl,
-            &mut journal,
-            &mut sequence,
-            &mut last_activity_at,
-        ) {
+        if let Err(error) = accept_command(command, session_id, ttl, &mut journal) {
             fail_pending_commands(&mut receiver, &error).await;
             return Err(error);
         }
     }
 
-    let ended_at = now_utc_millis();
-    sequence = sequence.saturating_add(1);
-    journal.append_record(&SessionEndedRecord {
-        schema_version: SCHEMA_VERSION,
-        record_type: "session_ended",
-        event_time: ended_at,
-        ingestion_sequence: sequence,
-        last_activity_at,
-        ended_at,
-        reason: close_reason,
-    })?;
     journal.finish()?;
     Ok(())
 }
@@ -387,31 +303,16 @@ fn accept_command(
     session_id: u64,
     ttl: Duration,
     journal: &mut SessionJournal,
-    sequence: &mut u64,
-    last_activity_at: &mut i64,
 ) -> Result<(), String> {
     let accepted_at = now_utc_millis();
     match command {
-        SessionCommand::PageView { event, respond_to } => {
-            *sequence = sequence.saturating_add(1);
-            let result = journal.append_record(&PageViewRecord {
-                schema_version: SCHEMA_VERSION,
-                record_type: "page_view",
-                event_time: event.event_time_millis,
-                ingestion_sequence: *sequence,
-                path: &event.path,
-                referrer: event.referrer.as_deref(),
-            });
-            if result.is_ok() {
-                *last_activity_at = accepted_at;
-            }
+        SessionCommand::Event { encoded, respond_to } => {
+            let result = journal.append_event(&encoded);
             let response_result = result.clone();
             let _ = respond_to.send(response_result);
             result
         }
-        SessionCommand::Ping { event, respond_to } => {
-            let _client_event_time = event.event_time_millis;
-            *last_activity_at = accepted_at;
+        SessionCommand::Ping { respond_to } => {
             let output = KeepAliveOutput {
                 session_id,
                 expires_at_millis: accepted_at.saturating_add(duration_millis_i64(ttl)),
@@ -426,7 +327,7 @@ fn accept_command(
 async fn fail_pending_commands(receiver: &mut mpsc::Receiver<SessionCommand>, error: &str) {
     while let Some(command) = receiver.recv().await {
         match command {
-            SessionCommand::PageView { respond_to, .. } => {
+            SessionCommand::Event { respond_to, .. } => {
                 let _ = respond_to.send(Err(error.to_string()));
             }
             SessionCommand::Ping { respond_to, .. } => {

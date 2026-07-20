@@ -1,71 +1,60 @@
-use crate::models::{IngestEvent, KeepAliveEvent, PageViewEvent};
+const EVENT_TYPE_PAGE_VIEW: i32 = 0;
 
-const EVENT_TYPE_PAGE_VIEW: i32 = 1;
-const EVENT_TYPE_KEEPALIVE: i32 = 2;
-
-pub(crate) fn parse_ingest_event(session_id: u64, payload: &[u8]) -> Result<IngestEvent, String> {
-    let mut offset = 0usize;
-    let event_type = read_int(payload, &mut offset, "event_type")?;
-    let event_payload = &payload[offset..];
-
-    match event_type {
-        EVENT_TYPE_PAGE_VIEW => {
-            parse_page_view_event(session_id, event_payload).map(IngestEvent::PageView)
-        }
-        EVENT_TYPE_KEEPALIVE => {
-            parse_keepalive_event(session_id, event_payload).map(IngestEvent::KeepAlive)
-        }
-        _ => Err("unsupported event_type".to_string()),
-    }
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct PageViewEventRef<'a> {
+    pub(crate) event_time_millis: i64,
+    pub(crate) path: &'a str,
+    pub(crate) referrer: Option<&'a str>,
 }
 
-pub(crate) fn parse_page_view_event(
-    session_id: u64,
-    payload: &[u8],
-) -> Result<PageViewEvent, String> {
+pub(crate) fn validate_event(payload: &[u8]) -> Result<PageViewEventRef<'_>, String> {
     let mut offset = 0usize;
-
-    let event_time_millis = read_long(payload, &mut offset, "event_time_millis")?;
-    let path = read_utf8_string(payload, &mut offset, 2048, "path")?;
-    let referrer = read_optional_utf8_string(payload, &mut offset, 4096, "referrer")?;
-
+    let event = parse_event_at(payload, &mut offset)?;
     if offset != payload.len() {
         return Err("payload has trailing bytes".to_string());
     }
+    Ok(event)
+}
 
-    Ok(PageViewEvent {
+pub(crate) fn parse_event_at<'a>(
+    payload: &'a [u8],
+    offset: &mut usize,
+) -> Result<PageViewEventRef<'a>, String> {
+    let event_time_millis = read_long(payload, offset, "event_time_millis")?;
+    let event_type = read_int(payload, offset, "event_type")?;
+    if event_type != EVENT_TYPE_PAGE_VIEW {
+        return Err("unsupported event_type".to_string());
+    }
+    let path = read_utf8_string(payload, offset, 2048, "path")?;
+    let referrer = read_optional_utf8_string(payload, offset, 4096, "referrer")?;
+    Ok(PageViewEventRef {
         event_time_millis,
-        session_id,
         path,
         referrer,
     })
 }
 
-pub(crate) fn parse_keepalive_event(
-    session_id: u64,
+pub(crate) fn read_long(
     payload: &[u8],
-) -> Result<KeepAliveEvent, String> {
-    let mut offset = 0usize;
-    let event_time_millis = read_long(payload, &mut offset, "event_time_millis")?;
+    offset: &mut usize,
+    field_name: &str,
+) -> Result<i64, String> {
+    let encoded = read_var_u64(payload, offset, field_name)?;
+    Ok(((encoded >> 1) as i64) ^ -((encoded & 1) as i64))
+}
 
-    if offset != payload.len() {
-        return Err("payload has trailing bytes".to_string());
+pub(crate) fn encode_long(value: i64, output: &mut Vec<u8>) {
+    let mut encoded = (value.wrapping_shl(1) ^ (value >> 63)) as u64;
+    while encoded & !0x7f != 0 {
+        output.push((encoded as u8 & 0x7f) | 0x80);
+        encoded >>= 7;
     }
-
-    Ok(KeepAliveEvent {
-        event_time_millis,
-        session_id,
-    })
+    output.push(encoded as u8);
 }
 
 fn read_int(payload: &[u8], offset: &mut usize, field_name: &str) -> Result<i32, String> {
     let value = read_long(payload, offset, field_name)?;
     i32::try_from(value).map_err(|_| format!("{field_name} exceeds int range"))
-}
-
-fn read_long(payload: &[u8], offset: &mut usize, field_name: &str) -> Result<i64, String> {
-    let encoded = read_var_u64(payload, offset, field_name)?;
-    Ok(((encoded >> 1) as i64) ^ -((encoded & 1) as i64))
 }
 
 fn read_var_u64(payload: &[u8], offset: &mut usize, field_name: &str) -> Result<u64, String> {
@@ -105,46 +94,46 @@ fn read_string_length(
     Ok(field_len)
 }
 
-fn read_utf8_string(
-    payload: &[u8],
+fn read_utf8_string<'a>(
+    payload: &'a [u8],
     offset: &mut usize,
     max_len: usize,
     field_name: &str,
-) -> Result<String, String> {
+) -> Result<&'a str, String> {
     let field_len = read_string_length(payload, offset, max_len, field_name)?;
     if field_len == 0 {
         return Err(format!("{field_name} cannot be empty"));
     }
-    if payload.len().saturating_sub(*offset) < field_len {
-        return Err(format!("{field_name} bytes are truncated"));
-    }
-
-    let bytes = &payload[*offset..*offset + field_len];
-    *offset += field_len;
-
-    std::str::from_utf8(bytes)
-        .map(|value| value.to_string())
-        .map_err(|_| format!("{field_name} is not valid utf-8"))
+    let bytes = read_bytes(payload, offset, field_len, field_name)?;
+    std::str::from_utf8(bytes).map_err(|_| format!("{field_name} is not valid utf-8"))
 }
 
-fn read_optional_utf8_string(
-    payload: &[u8],
+fn read_optional_utf8_string<'a>(
+    payload: &'a [u8],
     offset: &mut usize,
     max_len: usize,
     field_name: &str,
-) -> Result<Option<String>, String> {
+) -> Result<Option<&'a str>, String> {
     let field_len = read_string_length(payload, offset, max_len, field_name)?;
     if field_len == 0 {
         return Ok(None);
     }
-    if payload.len().saturating_sub(*offset) < field_len {
+    let bytes = read_bytes(payload, offset, field_len, field_name)?;
+    std::str::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| format!("{field_name} is not valid utf-8"))
+}
+
+fn read_bytes<'a>(
+    payload: &'a [u8],
+    offset: &mut usize,
+    length: usize,
+    field_name: &str,
+) -> Result<&'a [u8], String> {
+    if payload.len().saturating_sub(*offset) < length {
         return Err(format!("{field_name} bytes are truncated"));
     }
-
-    let bytes = &payload[*offset..*offset + field_len];
-    *offset += field_len;
-
-    std::str::from_utf8(bytes)
-        .map(|value| Some(value.to_string()))
-        .map_err(|_| format!("{field_name} is not valid utf-8"))
+    let bytes = &payload[*offset..*offset + length];
+    *offset += length;
+    Ok(bytes)
 }

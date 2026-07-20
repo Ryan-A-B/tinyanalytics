@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use axum::body::{to_bytes, Body};
+use axum::body::{to_bytes, Body, Bytes};
 use axum::http::{Request, StatusCode};
 use fs2::FileExt;
 use rand::rngs::StdRng;
@@ -12,8 +12,8 @@ use tower::ServiceExt;
 
 use crate::auth::{create_token, AccessScope, AuthConfig};
 use crate::httpapi::build_router;
-use crate::models::{AppState, KeepAliveEvent, PageViewEvent};
-use crate::parser::{parse_ingest_event, parse_keepalive_event, parse_page_view_event};
+use crate::models::AppState;
+use crate::parser::{parse_event_at, read_long, validate_event};
 use crate::session::SessionRegistry;
 use crate::storage::{
     now_utc_millis, remove_stale_temporary_files, utc_path_parts_for_test, StorageRuntime,
@@ -31,14 +31,9 @@ fn encode_page_view_payload(
     let referrer_bytes = referrer.unwrap_or("").as_bytes();
     let mut payload = Vec::with_capacity(24 + path_bytes.len() + referrer_bytes.len());
     encode_long(event_time_millis, &mut payload);
+    encode_long(0, &mut payload);
     encode_string(path_bytes, &mut payload);
     encode_string(referrer_bytes, &mut payload);
-    payload
-}
-
-fn encode_keepalive_payload(event_time_millis: i64) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(10);
-    encode_long(event_time_millis, &mut payload);
     payload
 }
 
@@ -115,7 +110,7 @@ fn completed_session_files(root: &Path) -> Vec<PathBuf> {
             let path = entry.expect("directory entry should be readable").path();
             if path.is_dir() {
                 visit(&path, files);
-            } else if path.extension().and_then(|value| value.to_str()) == Some("jsonl") {
+            } else if path.extension().and_then(|value| value.to_str()) == Some("avro") {
                 files.push(path);
             }
         }
@@ -127,30 +122,40 @@ fn completed_session_files(root: &Path) -> Vec<PathBuf> {
     files
 }
 
-fn read_only_completed_session(root: &Path) -> (PathBuf, String) {
+fn read_only_completed_session(root: &Path) -> (PathBuf, Vec<u8>) {
     let files = completed_session_files(root);
     assert_eq!(files.len(), 1);
-    let contents = std::fs::read_to_string(&files[0]).expect("session should be readable");
+    let contents = std::fs::read(&files[0]).expect("session should be readable");
     (files[0].clone(), contents)
 }
 
+fn decode_block_header(contents: &[u8]) -> (usize, usize, usize) {
+    let mut offset = 0usize;
+    let object_count = read_long(contents, &mut offset, "object_count")
+        .expect("object count should decode");
+    let payload_size =
+        read_long(contents, &mut offset, "payload_size").expect("payload size should decode");
+    assert!(object_count >= 0);
+    assert!(payload_size >= 0);
+    (object_count as usize, payload_size as usize, offset)
+}
+
 #[test]
-fn parse_page_view_event_uses_session_id_from_route() {
+fn event_validation_borrows_page_view_fields() {
     let payload = encode_page_view_payload(
         1_700_000_000_000,
         "/pricing",
         Some("https://example.com"),
     );
-    let event = parse_page_view_event(123, &payload).expect("payload should parse");
+    let event = validate_event(&payload).expect("payload should parse");
     assert_eq!(event.event_time_millis, 1_700_000_000_000);
-    assert_eq!(event.session_id, 123);
     assert_eq!(event.path, "/pricing");
-    assert_eq!(event.referrer.as_deref(), Some("https://example.com"));
+    assert_eq!(event.referrer, Some("https://example.com"));
 }
 
 #[test]
-fn parse_page_view_event_requires_event_time() {
-    assert!(parse_page_view_event(123, &[]).is_err());
+fn event_validation_requires_event_time() {
+    assert!(validate_event(&[]).is_err());
 }
 
 #[test]
@@ -163,29 +168,37 @@ fn avro_like_long_decoder_handles_zig_zag_boundaries() {
         (&[0x80, 0x01][..], 64),
     ];
     for (encoded, expected) in cases {
-        let event = parse_keepalive_event(123, encoded).expect("long should decode");
-        assert_eq!(event.event_time_millis, expected);
+        let mut offset = 0usize;
+        assert_eq!(
+            read_long(encoded, &mut offset, "value").expect("long should decode"),
+            expected
+        );
+        assert_eq!(offset, encoded.len());
     }
-    assert!(parse_keepalive_event(123, &[0x80; 10]).is_err());
+    let mut offset = 0usize;
+    assert!(read_long(&[0x80; 10], &mut offset, "value").is_err());
 }
 
 #[test]
 fn avro_like_string_length_uses_a_long_prefix() {
     let path = format!("/{}", "x".repeat(127));
     let payload = encode_page_view_payload(0, &path, None);
-    assert_eq!(&payload[..3], &[0x00, 0x80, 0x02]);
-    let event = parse_page_view_event(123, &payload).expect("payload should parse");
+    assert_eq!(&payload[..4], &[0x00, 0x00, 0x80, 0x02]);
+    let event = validate_event(&payload).expect("payload should parse");
     assert_eq!(event.path, path);
-    assert!(parse_page_view_event(123, &[0x00, 0x01]).is_err());
+    assert!(validate_event(&[0x00, 0x00, 0x01]).is_err());
 }
 
 #[test]
-fn event_type_uses_avro_int_encoding() {
-    let event = parse_ingest_event(123, &[0x04, 0x00]).expect("heartbeat should parse");
-    assert!(matches!(event, crate::models::IngestEvent::KeepAlive(_)));
-    let page_view = wrap_http_event(1, encode_page_view_payload(0, "/", None));
-    assert!(parse_ingest_event(123, &page_view).is_ok());
-    assert!(parse_ingest_event(123, &[0x01, 0x00]).is_err());
+fn page_view_is_union_branch_zero_after_timestamp() {
+    let page_view = encode_page_view_payload(1, "/", None);
+    assert_eq!(&page_view[..2], &[0x02, 0x00]);
+    assert!(validate_event(&page_view).is_ok());
+
+    let mut unsupported = Vec::new();
+    encode_long(1, &mut unsupported);
+    encode_long(1, &mut unsupported);
+    assert!(validate_event(&unsupported).is_err());
 }
 
 #[test]
@@ -207,9 +220,9 @@ fn cleanup_removes_only_unlocked_temporary_session_files() {
     let session_dir = root.join("sessions/2026/07/17");
     std::fs::create_dir_all(&temporary_dir).expect("temporary directory should be created");
     std::fs::create_dir_all(&session_dir).expect("session directory should be created");
-    let published = session_dir.join("T120000-1.jsonl");
-    let orphan = temporary_dir.join("2.jsonl");
-    let active_path = temporary_dir.join("3.jsonl");
+    let published = session_dir.join("T120000-1.avro");
+    let orphan = temporary_dir.join("2.events");
+    let active_path = temporary_dir.join("3.block");
     std::fs::write(&published, b"published\n").expect("published fixture should be written");
     std::fs::write(&orphan, b"orphan\n").expect("orphan fixture should be written");
     std::fs::write(&active_path, b"active\n").expect("active fixture should be written");
@@ -364,13 +377,10 @@ async fn http_page_view_is_published_on_shutdown() {
         .as_u64()
         .expect("session id should be present");
 
-    let event_body = wrap_http_event(
-        1,
-        encode_page_view_payload(
-            now_utc_millis(),
-            "/from-http",
-            Some("https://example.com"),
-        ),
+    let event_body = encode_page_view_payload(
+        now_utc_millis(),
+        "/from-http",
+        Some("https://example.com"),
     );
     let event_response = app
         .oneshot(
@@ -380,7 +390,7 @@ async fn http_page_view_is_published_on_shutdown() {
                     "/sessions/{session_id}/events?access_token={token}"
                 ))
                 .header("content-type", "application/octet-stream")
-                .body(Body::from(event_body))
+                .body(Body::from(event_body.clone()))
                 .unwrap(),
         )
         .await
@@ -398,16 +408,20 @@ async fn http_page_view_is_published_on_shutdown() {
         .file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| {
-            name.starts_with('T') && name.ends_with(&format!("-{session_id}.jsonl"))
+            name.starts_with('T') && name.ends_with(&format!("-{session_id}.avro"))
         }));
-    assert!(contents.contains("\"path\":\"/from-http\""));
-    assert_eq!(contents.lines().count(), 3);
+    let (object_count, payload_size, payload_offset) = decode_block_header(&contents);
+    assert_eq!(object_count, 1);
+    assert_eq!(payload_size, event_body.len());
+    assert_eq!(&contents[payload_offset..], event_body.as_slice());
+    let event = validate_event(&contents[payload_offset..]).expect("stored event should validate");
+    assert_eq!(event.path, "/from-http");
     let _ = std::fs::remove_dir_all(root);
 }
 
 #[tokio::test]
-async fn randomized_http_events_round_trip_to_session_jsonl() {
-    let root = test_directory("randomized_http_round_trip");
+async fn randomized_http_events_round_trip_without_transforming_block_objects() {
+    let root = test_directory("randomized_http_block_round_trip");
     let mut storage = StorageRuntime::open(root.clone()).expect("storage should open");
     let sessions = create_registry(&storage, 1, Duration::from_secs(60));
     let auth_config = test_auth_config();
@@ -442,11 +456,24 @@ async fn randomized_http_events_round_trip_to_session_jsonl() {
     let mut expected_page_views = Vec::new();
     let mut ping_count = 0usize;
     for _ in 0..256 {
-        let event_time = 1_800_000_000_000i64 + rng.gen_range(0..1_000_000i64);
-        let (event_type, payload, expected_status) = if rng.gen_ratio(1, 5) {
+        if rng.gen_ratio(1, 5) {
             ping_count = ping_count.saturating_add(1);
-            (2, encode_keepalive_payload(event_time), StatusCode::OK)
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!(
+                            "/sessions/{session_id}/ping?access_token={token}"
+                        ))
+                        .body(Body::empty())
+                        .expect("ping request should build"),
+                )
+                .await
+                .expect("ping request should complete");
+            assert_eq!(response.status(), StatusCode::OK);
         } else {
+            let event_time = 1_800_000_000_000i64 + rng.gen_range(0..1_000_000i64);
             let path_length = rng.gen_range(1..=240);
             let path = format!("/{}", random_ascii(&mut rng, path_length));
             let referrer = if rng.gen_bool(0.6) {
@@ -459,25 +486,23 @@ async fn randomized_http_events_round_trip_to_session_jsonl() {
                 None
             };
             let payload = encode_page_view_payload(event_time, &path, referrer.as_deref());
-            expected_page_views.push((event_time, path, referrer));
-            (1, payload, StatusCode::ACCEPTED)
-        };
-
-        let response = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri(format!(
-                        "/sessions/{session_id}/events?access_token={token}"
-                    ))
-                    .header("content-type", "application/octet-stream")
-                    .body(Body::from(wrap_http_event(event_type, payload)))
-                    .expect("event request should build"),
-            )
-            .await
-            .expect("event request should complete");
-        assert_eq!(response.status(), expected_status);
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!(
+                            "/sessions/{session_id}/events?access_token={token}"
+                        ))
+                        .header("content-type", "application/octet-stream")
+                        .body(Body::from(payload.clone()))
+                        .expect("event request should build"),
+                )
+                .await
+                .expect("event request should complete");
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+            expected_page_views.push((event_time, path, referrer, payload));
+        }
     }
     assert!(ping_count > 0);
     assert!(!expected_page_views.is_empty());
@@ -489,34 +514,33 @@ async fn randomized_http_events_round_trip_to_session_jsonl() {
     storage.shutdown().await.expect("storage should shut down");
 
     let (_, contents) = read_only_completed_session(&root);
-    let records = contents
-        .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("record should be JSON"))
-        .collect::<Vec<_>>();
-    assert_eq!(records.len(), expected_page_views.len() + 2);
-    assert_eq!(records[0]["type"], "session_started");
-    assert_eq!(records[0]["session_id"], session_id);
+    let (object_count, payload_size, payload_offset) = decode_block_header(&contents);
+    assert_eq!(object_count, expected_page_views.len());
+    let expected_payload_size = expected_page_views
+        .iter()
+        .map(|(_, _, _, encoded)| encoded.len())
+        .sum::<usize>();
+    assert_eq!(payload_size, expected_payload_size);
+    assert_eq!(contents.len() - payload_offset, expected_payload_size);
 
-    for (index, (expected_time, expected_path, expected_referrer)) in
-        expected_page_views.iter().enumerate()
-    {
-        let record = &records[index + 1];
-        assert_eq!(record["type"], "page_view");
-        assert_eq!(record["ingestion_sequence"], (index + 1) as u64);
-        assert_eq!(record["event_time"], *expected_time);
-        assert_eq!(record["path"], expected_path.as_str());
+    let expected_bytes = expected_page_views
+        .iter()
+        .flat_map(|(_, _, _, encoded)| encoded.iter().copied())
+        .collect::<Vec<_>>();
+    assert_eq!(&contents[payload_offset..], expected_bytes.as_slice());
+
+    let mut event_offset = payload_offset;
+    for (expected_time, expected_path, expected_referrer, _) in &expected_page_views {
+        let event = parse_event_at(&contents, &mut event_offset)
+            .expect("stored event should decode from block");
+        assert_eq!(event.event_time_millis, *expected_time);
+        assert_eq!(event.path, expected_path.as_str());
         match expected_referrer {
-            Some(referrer) => assert_eq!(record["referrer"], referrer.as_str()),
-            None => assert!(record["referrer"].is_null()),
+            Some(referrer) => assert_eq!(event.referrer, Some(referrer.as_str())),
+            None => assert_eq!(event.referrer, None),
         }
     }
-
-    let ended = records.last().expect("session should end");
-    assert_eq!(ended["type"], "session_ended");
-    assert_eq!(
-        ended["ingestion_sequence"],
-        (expected_page_views.len() + 1) as u64
-    );
+    assert_eq!(event_offset, contents.len());
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -530,21 +554,18 @@ async fn pings_do_not_fill_the_session_file() {
         .create_session(started_at)
         .expect("session should be created");
 
+    let encoded_event = encode_page_view_payload(
+        started_at,
+        "/pricing",
+        Some("https://example.com"),
+    );
     sessions
-        .ingest_page_view(PageViewEvent {
-            event_time_millis: started_at,
-            session_id: created.session_id,
-            path: "/pricing".to_string(),
-            referrer: Some("https://example.com".to_string()),
-        })
+        .ingest_event(created.session_id, Bytes::from(encoded_event.clone()))
         .await
         .expect("page view should be accepted");
     for _ in 0..5 {
         sessions
-            .keep_alive(KeepAliveEvent {
-                event_time_millis: now_utc_millis(),
-                session_id: created.session_id,
-            })
+            .keep_alive(created.session_id)
             .await
             .expect("ping should be accepted");
     }
@@ -557,23 +578,15 @@ async fn pings_do_not_fill_the_session_file() {
     storage.shutdown().await.expect("storage should shut down");
 
     let (session_path, session_contents) = read_only_completed_session(&root);
-    let records = session_contents
-        .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("record should be JSON"))
-        .collect::<Vec<_>>();
-    assert_eq!(records.len(), 3);
-    assert_eq!(records[0]["type"], "session_started");
-    assert_eq!(records[0]["session_id"], created.session_id);
-    assert_eq!(records[0]["started_at"], started_at);
-    assert_eq!(records[1]["type"], "page_view");
-    assert_eq!(records[2]["type"], "session_ended");
-    assert!(records[2]["last_activity_at"].as_i64().is_some());
-    assert_eq!(records[2]["reason"], "shutdown");
+    let (object_count, payload_size, payload_offset) = decode_block_header(&session_contents);
+    assert_eq!(object_count, 1);
+    assert_eq!(payload_size, encoded_event.len());
+    assert_eq!(&session_contents[payload_offset..], encoded_event.as_slice());
     assert_eq!(
         std::fs::metadata(session_path)
             .expect("session metadata should exist")
             .len(),
-        session_contents.len() as u64
+        session_contents.len() as u64,
     );
     let _ = std::fs::remove_dir_all(root);
 }
@@ -597,11 +610,10 @@ async fn ttl_self_closes_and_publishes_session() {
     storage.shutdown().await.expect("storage should shut down");
 
     let (_, contents) = read_only_completed_session(&root);
-    let ended: serde_json::Value =
-        serde_json::from_str(contents.lines().last().expect("session should have a record"))
-            .expect("session end should be JSON");
-    assert_eq!(ended["type"], "session_ended");
-    assert_eq!(ended["reason"], "ttl");
+    let (object_count, payload_size, payload_offset) = decode_block_header(&contents);
+    assert_eq!(object_count, 0);
+    assert_eq!(payload_size, 0);
+    assert_eq!(payload_offset, contents.len());
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -615,21 +627,17 @@ async fn repeated_events_spill_without_growing_the_session_buffer() {
         .create_session(started_at)
         .expect("session should be created");
     let path = format!("/{}", "x".repeat(780));
+    let encoded_event = encode_page_view_payload(now_utc_millis(), &path, None);
 
     for _ in 0..360 {
         sessions
-            .ingest_page_view(PageViewEvent {
-                event_time_millis: now_utc_millis(),
-                session_id: created.session_id,
-                path: path.clone(),
-                referrer: None,
-            })
+            .ingest_event(created.session_id, Bytes::from(encoded_event.clone()))
             .await
             .expect("event should be accepted");
     }
     let temporary_path = root
         .join("temp")
-        .join(format!("{}.jsonl", created.session_id));
+        .join(format!("{}.events", created.session_id));
     assert!(temporary_path.exists());
     assert!(completed_session_files(&root).is_empty());
 
@@ -644,18 +652,19 @@ async fn repeated_events_spill_without_growing_the_session_buffer() {
     assert_eq!(
         session_path.strip_prefix(&root).expect("path should be relative"),
         Path::new(&format!(
-            "sessions/2023/11/14/T221320-{}.jsonl",
+            "sessions/2023/11/14/T221320-{}.avro",
             created.session_id
         ))
     );
     let metadata = std::fs::metadata(&session_path).expect("session metadata should exist");
     assert!(metadata.len() > SESSION_BUFFER_CAPACITY as u64);
-    assert_eq!(contents.lines().count(), 362);
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(contents.lines().last().unwrap())
-            .expect("last record should be JSON")["type"],
-        "session_ended"
-    );
+    let (object_count, payload_size, payload_offset) = decode_block_header(&contents);
+    assert_eq!(object_count, 360);
+    assert_eq!(payload_size, encoded_event.len() * 360);
+    assert_eq!(contents.len() - payload_offset, payload_size);
+    for event in contents[payload_offset..].chunks_exact(encoded_event.len()) {
+        assert_eq!(event, encoded_event.as_slice());
+    }
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -704,11 +713,4 @@ fn zero_capacity_is_rejected() {
         storage.shutdown().await.expect("storage should shut down");
         let _ = std::fs::remove_dir_all(root);
     });
-}
-
-fn wrap_http_event(event_type: i32, payload: Vec<u8>) -> Vec<u8> {
-    let mut wrapped = Vec::with_capacity(payload.len() + 5);
-    encode_long(i64::from(event_type), &mut wrapped);
-    wrapped.extend_from_slice(&payload);
-    wrapped
 }

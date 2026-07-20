@@ -24,9 +24,9 @@ Copy `browser/tinyanalytics-v0.autotrack.js` to your website assets and include 
   - hash route changes
 - Script creates a session via `POST /sessions` on init.
 - Script sends binary payloads to `POST /sessions/{session_id}/events`.
-- While the page is visible, the script sends keepalive heartbeats through the session event route every 20s.
+- While the page is visible, the script sends an empty-body keepalive to `POST /sessions/{session_id}/ping` every 20s.
 - Event bodies are capped at 1 KiB. Oversized page-view events are dropped by the script and rejected by the service.
-- Event bodies use Avro-style zig-zag variable-length integers and long-prefixed UTF-8 strings, without an embedded schema.
+- Event bodies use Avro-style zig-zag variable-length integers and long-prefixed UTF-8 strings, without an embedded schema. A page view is timestamp, union branch `0`, path, then referrer.
 - `data-endpoint` is the TinyAnalytics base URL, such as `https://analytics.example.com`.
 - If `data-endpoint` is missing, same-origin is used.
 - `data-include-referrer=\"false\"` disables referrer tracking.

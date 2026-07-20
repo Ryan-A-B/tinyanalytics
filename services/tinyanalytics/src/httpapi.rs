@@ -7,10 +7,8 @@ use axum::{Json, Router};
 use tower_http::cors::{AllowHeaders, AllowOrigin, CorsLayer};
 
 use crate::auth::{authorize, decode_token, AccessScope};
-use crate::models::{
-    AccessTokenQuery, AppState, IngestEvent, KeepAliveResponse, SessionCreateResponse,
-};
-use crate::parser::parse_ingest_event;
+use crate::models::{AccessTokenQuery, AppState, KeepAliveResponse, SessionCreateResponse};
+use crate::parser::validate_event;
 use crate::session::{CreateSessionError, RouteError};
 use crate::storage::now_utc_millis;
 
@@ -22,6 +20,10 @@ pub(crate) fn build_router(state: AppState) -> Router {
         .route(
             "/sessions/:session_id/events",
             post(handle_events).options(handle_options),
+        )
+        .route(
+            "/sessions/:session_id/ping",
+            post(handle_ping).options(handle_options),
         )
         .layer(DefaultBodyLimit::max(MAX_INGEST_BODY_BYTES))
         .layer(
@@ -89,24 +91,38 @@ async fn handle_events(
         return response;
     }
 
-    let ingest_event = match parse_ingest_event(session_id, &body) {
-        Ok(event) => event,
-        Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
-    };
+    if let Err(error) = validate_event(&body) {
+        return (StatusCode::BAD_REQUEST, error).into_response();
+    }
 
-    match ingest_event {
-        IngestEvent::PageView(event) => match state.sessions.ingest_page_view(event).await {
-            Ok(()) => StatusCode::ACCEPTED.into_response(),
-            Err(error) => route_error_response(error, "ingest failed"),
-        },
-        IngestEvent::KeepAlive(event) => match state.sessions.keep_alive(event).await {
-            Ok(output) => Json(KeepAliveResponse {
-                session_id: output.session_id,
-                expires_at_millis: output.expires_at_millis,
-            })
-            .into_response(),
-            Err(error) => route_error_response(error, "keepalive failed"),
-        },
+    match state.sessions.ingest_event(session_id, body).await {
+        Ok(()) => StatusCode::ACCEPTED.into_response(),
+        Err(error) => route_error_response(error, "ingest failed"),
+    }
+}
+
+async fn handle_ping(
+    State(state): State<AppState>,
+    Path(session_id): Path<u64>,
+    headers: HeaderMap,
+    Query(query): Query<AccessTokenQuery>,
+) -> Response {
+    if let Err(response) = authorize_request(
+        &state,
+        &headers,
+        query.access_token.as_deref(),
+        AccessScope::Write,
+    ) {
+        return response;
+    }
+
+    match state.sessions.keep_alive(session_id).await {
+        Ok(output) => Json(KeepAliveResponse {
+            session_id: output.session_id,
+            expires_at_millis: output.expires_at_millis,
+        })
+        .into_response(),
+        Err(error) => route_error_response(error, "ping failed"),
     }
 }
 

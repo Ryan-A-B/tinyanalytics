@@ -1,13 +1,15 @@
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fs2::FileExt;
-use serde::Serialize;
+
+use crate::parser::encode_long;
 
 pub(crate) const SESSION_BUFFER_CAPACITY: usize = 256 * 1024;
+const COPY_BUFFER_CAPACITY: usize = 8 * 1024;
 const LOCK_FILE_NAME: &str = ".tinyanalytics.lock";
 const TEMP_DIRECTORY_NAME: &str = "temp";
 
@@ -23,10 +25,13 @@ pub(crate) struct StorageRuntime {
 
 pub(crate) struct SessionJournal {
     root: Arc<PathBuf>,
-    temporary_path: PathBuf,
+    spool_path: PathBuf,
+    publishing_path: PathBuf,
     final_path: PathBuf,
-    file: Option<File>,
+    spool_file: Option<File>,
     buffer: Vec<u8>,
+    object_count: i64,
+    payload_size: i64,
 }
 
 impl StorageRuntime {
@@ -72,39 +77,52 @@ impl StorageHandle {
         started_at_millis: i64,
     ) -> Result<SessionJournal, String> {
         let (year, month, day, hour, minute, second) = utc_path_parts_from_millis(started_at_millis)?;
+        let temporary_root = self.root.join(TEMP_DIRECTORY_NAME);
+        let spool_path = temporary_root.join(format!("{session_id}.events"));
+        let publishing_path = temporary_root.join(format!("{session_id}.block"));
         let final_path = self.root.join(format!(
-            "sessions/{year:04}/{month:02}/{day:02}/T{hour:02}{minute:02}{second:02}-{session_id}.jsonl"
+            "sessions/{year:04}/{month:02}/{day:02}/T{hour:02}{minute:02}{second:02}-{session_id}.avro"
         ));
-        let temporary_path = self
-            .root
-            .join(TEMP_DIRECTORY_NAME)
-            .join(format!("{session_id}.jsonl"));
-        if temporary_path.exists() || final_path.exists() {
+        if spool_path.exists() || publishing_path.exists() || final_path.exists() {
             return Err(format!("session file already exists for session {session_id}"));
         }
 
         Ok(SessionJournal {
             root: self.root.clone(),
-            temporary_path,
+            spool_path,
+            publishing_path,
             final_path,
-            file: None,
+            spool_file: None,
             buffer: Vec::with_capacity(SESSION_BUFFER_CAPACITY),
+            object_count: 0,
+            payload_size: 0,
         })
     }
 }
 
 impl SessionJournal {
-    pub(crate) fn append_record<T: Serialize>(&mut self, record: &T) -> Result<(), String> {
-        serde_json::to_writer(&mut *self, record)
-            .map_err(|error| format!("failed to serialize session record: {error}"))?;
-        self.write_all(b"\n")
-            .map_err(|error| format!("failed to terminate session record: {error}"))
+    pub(crate) fn append_event(&mut self, encoded_event: &[u8]) -> Result<(), String> {
+        let event_size = i64::try_from(encoded_event.len())
+            .map_err(|_| "event length exceeds long range".to_string())?;
+        let next_count = self
+            .object_count
+            .checked_add(1)
+            .ok_or_else(|| "session object count exceeds long range".to_string())?;
+        let next_size = self
+            .payload_size
+            .checked_add(event_size)
+            .ok_or_else(|| "session payload size exceeds long range".to_string())?;
+
+        self.write_all(encoded_event)
+            .map_err(|error| format!("failed to append event bytes: {error}"))?;
+        self.object_count = next_count;
+        self.payload_size = next_size;
+        Ok(())
     }
 
     pub(crate) fn finish(mut self) -> Result<(), String> {
         self.spill()
             .map_err(|error| format!("failed to write final session bytes: {error}"))?;
-        self.file.take();
 
         let final_parent = self
             .final_path
@@ -116,51 +134,109 @@ impl SessionJournal {
                 final_parent.display()
             )
         })?;
+        let temporary_parent = self
+            .publishing_path
+            .parent()
+            .unwrap_or_else(|| self.root.as_path());
+        std::fs::create_dir_all(temporary_parent).map_err(|error| {
+            format!(
+                "failed to create temporary directory {}: {error}",
+                temporary_parent.display()
+            )
+        })?;
         if self.final_path.exists() {
             return Err(format!(
                 "refusing to replace completed session file {}",
                 self.final_path.display()
             ));
         }
-        std::fs::rename(&self.temporary_path, &self.final_path).map_err(|error| {
+
+        let mut publishing_file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&self.publishing_path)
+            .map_err(|error| {
+                format!(
+                    "failed to create publishing file {}: {error}",
+                    self.publishing_path.display()
+                )
+            })?;
+        publishing_file.try_lock_exclusive().map_err(|error| {
+            format!(
+                "failed to lock publishing file {}: {error}",
+                self.publishing_path.display()
+            )
+        })?;
+
+        let mut header = Vec::with_capacity(20);
+        encode_long(self.object_count, &mut header);
+        encode_long(self.payload_size, &mut header);
+        publishing_file
+            .write_all(&header)
+            .map_err(|error| format!("failed to write session block header: {error}"))?;
+
+        let copied = if let Some(spool_file) = self.spool_file.as_mut() {
+            spool_file
+                .seek(SeekFrom::Start(0))
+                .map_err(|error| format!("failed to rewind session spool: {error}"))?;
+            copy_bytes(spool_file, &mut publishing_file)?
+        } else {
+            0
+        };
+        if copied != self.payload_size as u64 {
+            return Err(format!(
+                "session spool size mismatch: expected {}, copied {copied}",
+                self.payload_size
+            ));
+        }
+
+        drop(publishing_file);
+        std::fs::rename(&self.publishing_path, &self.final_path).map_err(|error| {
             format!(
                 "failed to publish session {} as {}: {error}",
-                self.temporary_path.display(),
+                self.publishing_path.display(),
                 self.final_path.display()
             )
         })?;
+
+        self.spool_file.take();
+        let _ = std::fs::remove_file(&self.spool_path);
         Ok(())
     }
 
-    fn ensure_file(&mut self) -> std::io::Result<&mut File> {
-        if self.file.is_none() {
+    fn ensure_spool_file(&mut self) -> std::io::Result<&mut File> {
+        if self.spool_file.is_none() {
             let parent = self
-                .temporary_path
+                .spool_path
                 .parent()
                 .unwrap_or_else(|| self.root.as_path());
             std::fs::create_dir_all(parent)?;
             let file = OpenOptions::new()
                 .create_new(true)
+                .read(true)
                 .write(true)
-                .open(&self.temporary_path)?;
+                .open(&self.spool_path)?;
             if let Err(error) = file.try_lock_exclusive() {
                 drop(file);
-                let _ = std::fs::remove_file(&self.temporary_path);
+                let _ = std::fs::remove_file(&self.spool_path);
                 return Err(error);
             }
-            self.file = Some(file);
+            self.spool_file = Some(file);
         }
-        Ok(self.file.as_mut().expect("session file was initialized"))
+        Ok(self
+            .spool_file
+            .as_mut()
+            .expect("session spool was initialized"))
     }
 
     fn spill(&mut self) -> std::io::Result<()> {
         if self.buffer.is_empty() {
             return Ok(());
         }
-        self.ensure_file()?;
-        self.file
+        self.ensure_spool_file()?;
+        self.spool_file
             .as_mut()
-            .expect("session file was initialized")
+            .expect("session spool was initialized")
             .write_all(&self.buffer)?;
         self.buffer.clear();
         Ok(())
@@ -184,6 +260,25 @@ impl Write for SessionJournal {
 
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
+    }
+}
+
+fn copy_bytes(reader: &mut File, writer: &mut File) -> Result<u64, String> {
+    let mut buffer = [0u8; COPY_BUFFER_CAPACITY];
+    let mut copied = 0u64;
+    loop {
+        let length = reader
+            .read(&mut buffer)
+            .map_err(|error| format!("failed to read session spool: {error}"))?;
+        if length == 0 {
+            return Ok(copied);
+        }
+        writer
+            .write_all(&buffer[..length])
+            .map_err(|error| format!("failed to write session block payload: {error}"))?;
+        copied = copied
+            .checked_add(length as u64)
+            .ok_or_else(|| "copied session size exceeds u64 range".to_string())?;
     }
 }
 
@@ -238,7 +333,7 @@ pub(crate) fn remove_stale_temporary_files(
 
     let now = SystemTime::now();
     let mut removed = 0usize;
-    visit_jsonl_files(&temporary_root, &mut |path| {
+    visit_files(&temporary_root, &mut |path| {
         let modified = path
             .metadata()
             .and_then(|metadata| metadata.modified())
@@ -277,7 +372,7 @@ pub(crate) fn remove_stale_temporary_files(
     Ok(removed)
 }
 
-fn visit_jsonl_files(
+fn visit_files(
     directory: &Path,
     visitor: &mut impl FnMut(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
@@ -287,8 +382,8 @@ fn visit_jsonl_files(
         let entry = entry.map_err(|error| format!("failed to read directory entry: {error}"))?;
         let path = entry.path();
         if path.is_dir() {
-            visit_jsonl_files(&path, visitor)?;
-        } else if path.extension().and_then(|value| value.to_str()) == Some("jsonl") {
+            visit_files(&path, visitor)?;
+        } else if path.is_file() {
             visitor(&path)?;
         }
     }
