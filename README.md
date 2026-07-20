@@ -37,6 +37,8 @@ The former summary routes are no longer served by ingress. Reporting belongs in 
 
 The browser heartbeat interval is fixed at 20 seconds. Each session channel holds eight commands and each HTTP event body is limited to 1 KiB.
 
+Binary event bodies use Avro-style primitive encodings without an embedded or published schema: zig-zag variable-length `int` and `long` values, and UTF-8 strings prefixed by a `long` byte length.
+
 ## Storage
 
 Session files use the session's UTC start date:

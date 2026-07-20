@@ -107,22 +107,13 @@
     var pathBytes = encodeUtf8WithLimit(path, 2048, "path");
     var referrerBytes = encodeUtf8WithLimit(referrer, 4096, "referrer");
 
-    var payloadSize = 8 + 2 + pathBytes.length + 2 + referrerBytes.length;
-    var payload = new Uint8Array(payloadSize);
-    var dataView = new DataView(payload.buffer);
-    var offset = 0;
-
-    dataView.setBigInt64(offset, BigInt(eventTimeMillis), true);
-    offset += 8;
-
-    dataView.setUint16(offset, pathBytes.length, true);
-    offset += 2;
-    payload.set(pathBytes, offset);
-    offset += pathBytes.length;
-
-    dataView.setUint16(offset, referrerBytes.length, true);
-    offset += 2;
-    payload.set(referrerBytes, offset);
+    var payload = concatenateBytes([
+      encodeLong(BigInt(eventTimeMillis)),
+      encodeLong(BigInt(pathBytes.length)),
+      pathBytes,
+      encodeLong(BigInt(referrerBytes.length)),
+      referrerBytes,
+    ]);
 
     var wrapped = wrapEventPayload(EVENT_TYPE_PAGE_VIEW, payload);
     if (wrapped.length > 1024) {
@@ -132,17 +123,35 @@
   }
 
   function encodeKeepalivePayload(eventTimeMillis) {
-    var payload = new Uint8Array(8);
-    var dataView = new DataView(payload.buffer);
-    dataView.setBigInt64(0, BigInt(eventTimeMillis), true);
-    return wrapEventPayload(EVENT_TYPE_KEEPALIVE, payload);
+    return wrapEventPayload(EVENT_TYPE_KEEPALIVE, encodeLong(BigInt(eventTimeMillis)));
   }
 
   function wrapEventPayload(eventType, payload) {
-    var wrapped = new Uint8Array(1 + payload.length);
-    wrapped[0] = eventType;
-    wrapped.set(payload, 1);
-    return wrapped;
+    return concatenateBytes([encodeLong(BigInt(eventType)), payload]);
+  }
+
+  function encodeLong(value) {
+    var encoded = BigInt.asUintN(64, (value << 1n) ^ (value >> 63n));
+    var bytes = [];
+    while ((encoded & ~0x7fn) !== 0n) {
+      bytes.push(Number((encoded & 0x7fn) | 0x80n));
+      encoded >>= 7n;
+    }
+    bytes.push(Number(encoded));
+    return new Uint8Array(bytes);
+  }
+
+  function concatenateBytes(parts) {
+    var totalLength = parts.reduce(function (total, part) {
+      return total + part.length;
+    }, 0);
+    var combined = new Uint8Array(totalLength);
+    var offset = 0;
+    parts.forEach(function (part) {
+      combined.set(part, offset);
+      offset += part.length;
+    });
+    return combined;
   }
 
   function sendBinary(url, payload, useBeacon) {

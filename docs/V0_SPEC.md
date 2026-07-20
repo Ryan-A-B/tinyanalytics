@@ -32,22 +32,27 @@ Content-Type: application/octet-stream
 
 The maximum body is 1 KiB. Larger bodies return `413`. A full session channel returns `429`; a closed or unknown session returns `410`.
 
-The first byte is the event type:
+The binary body loosely follows Avro primitive encoding without publishing or embedding a schema:
+
+- `int` and `long` values use variable-length zig-zag encoding.
+- A string is UTF-8 bytes prefixed by its byte length encoded as a `long`.
+
+The first value is an `int` event type:
 
 - `1`: page view
 - `2`: heartbeat
 
-Page-view payload fields, little-endian:
+Page-view fields:
 
-1. `event_time_millis: i64`
-2. `path_length: u16`
-3. UTF-8 path bytes
-4. `referrer_length: u16`
-5. optional UTF-8 referrer bytes
+1. `event_type: int`
+2. `event_time_millis: long`
+3. `path: string`
+4. `referrer: string`; an empty string means no referrer
 
-Heartbeat payload fields, little-endian:
+Heartbeat fields:
 
-1. `event_time_millis: i64`
+1. `event_type: int`
+2. `event_time_millis: long`
 
 The session ID comes from the request path and is not repeated in either binary event body.
 

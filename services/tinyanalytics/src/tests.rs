@@ -13,7 +13,7 @@ use tower::ServiceExt;
 use crate::auth::{create_token, AccessScope, AuthConfig};
 use crate::httpapi::build_router;
 use crate::models::{AppState, KeepAliveEvent, PageViewEvent};
-use crate::parser::parse_page_view_event;
+use crate::parser::{parse_ingest_event, parse_keepalive_event, parse_page_view_event};
 use crate::session::SessionRegistry;
 use crate::storage::{
     now_utc_millis, remove_stale_temporary_files, utc_path_parts_for_test, StorageRuntime,
@@ -29,17 +29,32 @@ fn encode_page_view_payload(
 ) -> Vec<u8> {
     let path_bytes = path.as_bytes();
     let referrer_bytes = referrer.unwrap_or("").as_bytes();
-    let mut payload = Vec::with_capacity(12 + path_bytes.len() + referrer_bytes.len());
-    payload.extend_from_slice(&event_time_millis.to_le_bytes());
-    payload.extend_from_slice(&(path_bytes.len() as u16).to_le_bytes());
-    payload.extend_from_slice(path_bytes);
-    payload.extend_from_slice(&(referrer_bytes.len() as u16).to_le_bytes());
-    payload.extend_from_slice(referrer_bytes);
+    let mut payload = Vec::with_capacity(24 + path_bytes.len() + referrer_bytes.len());
+    encode_long(event_time_millis, &mut payload);
+    encode_string(path_bytes, &mut payload);
+    encode_string(referrer_bytes, &mut payload);
     payload
 }
 
 fn encode_keepalive_payload(event_time_millis: i64) -> Vec<u8> {
-    event_time_millis.to_le_bytes().to_vec()
+    let mut payload = Vec::with_capacity(10);
+    encode_long(event_time_millis, &mut payload);
+    payload
+}
+
+fn encode_long(value: i64, output: &mut Vec<u8>) {
+    let mut encoded = (value.wrapping_shl(1) ^ (value >> 63)) as u64;
+    while encoded & !0x7f != 0 {
+        output.push((encoded as u8 & 0x7f) | 0x80);
+        encoded >>= 7;
+    }
+    output.push(encoded as u8);
+}
+
+fn encode_string(value: &[u8], output: &mut Vec<u8>) {
+    let length = i64::try_from(value.len()).expect("test string length should fit in long");
+    encode_long(length, output);
+    output.extend_from_slice(value);
 }
 
 fn random_ascii(rng: &mut StdRng, length: usize) -> String {
@@ -135,11 +150,42 @@ fn parse_page_view_event_uses_session_id_from_route() {
 
 #[test]
 fn parse_page_view_event_requires_event_time() {
-    let mut payload = Vec::new();
-    payload.extend_from_slice(&1u16.to_le_bytes());
-    payload.push(b'/');
-    payload.extend_from_slice(&0u16.to_le_bytes());
-    assert!(parse_page_view_event(123, &payload).is_err());
+    assert!(parse_page_view_event(123, &[]).is_err());
+}
+
+#[test]
+fn avro_like_long_decoder_handles_zig_zag_boundaries() {
+    let cases = [
+        (&[0x00][..], 0),
+        (&[0x01][..], -1),
+        (&[0x02][..], 1),
+        (&[0x03][..], -2),
+        (&[0x80, 0x01][..], 64),
+    ];
+    for (encoded, expected) in cases {
+        let event = parse_keepalive_event(123, encoded).expect("long should decode");
+        assert_eq!(event.event_time_millis, expected);
+    }
+    assert!(parse_keepalive_event(123, &[0x80; 10]).is_err());
+}
+
+#[test]
+fn avro_like_string_length_uses_a_long_prefix() {
+    let path = format!("/{}", "x".repeat(127));
+    let payload = encode_page_view_payload(0, &path, None);
+    assert_eq!(&payload[..3], &[0x00, 0x80, 0x02]);
+    let event = parse_page_view_event(123, &payload).expect("payload should parse");
+    assert_eq!(event.path, path);
+    assert!(parse_page_view_event(123, &[0x00, 0x01]).is_err());
+}
+
+#[test]
+fn event_type_uses_avro_int_encoding() {
+    let event = parse_ingest_event(123, &[0x04, 0x00]).expect("heartbeat should parse");
+    assert!(matches!(event, crate::models::IngestEvent::KeepAlive(_)));
+    let page_view = wrap_http_event(1, encode_page_view_payload(0, "/", None));
+    assert!(parse_ingest_event(123, &page_view).is_ok());
+    assert!(parse_ingest_event(123, &[0x01, 0x00]).is_err());
 }
 
 #[test]
@@ -660,9 +706,9 @@ fn zero_capacity_is_rejected() {
     });
 }
 
-fn wrap_http_event(event_type: u8, payload: Vec<u8>) -> Vec<u8> {
-    let mut wrapped = Vec::with_capacity(payload.len() + 1);
-    wrapped.push(event_type);
+fn wrap_http_event(event_type: i32, payload: Vec<u8>) -> Vec<u8> {
+    let mut wrapped = Vec::with_capacity(payload.len() + 5);
+    encode_long(i64::from(event_type), &mut wrapped);
     wrapped.extend_from_slice(&payload);
     wrapped
 }

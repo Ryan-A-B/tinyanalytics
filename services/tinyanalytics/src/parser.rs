@@ -1,15 +1,12 @@
 use crate::models::{IngestEvent, KeepAliveEvent, PageViewEvent};
 
-const EVENT_TYPE_PAGE_VIEW: u8 = 1;
-const EVENT_TYPE_KEEPALIVE: u8 = 2;
+const EVENT_TYPE_PAGE_VIEW: i32 = 1;
+const EVENT_TYPE_KEEPALIVE: i32 = 2;
 
 pub(crate) fn parse_ingest_event(session_id: u64, payload: &[u8]) -> Result<IngestEvent, String> {
-    if payload.is_empty() {
-        return Err("missing event_type".to_string());
-    }
-
-    let event_type = payload[0];
-    let event_payload = &payload[1..];
+    let mut offset = 0usize;
+    let event_type = read_int(payload, &mut offset, "event_type")?;
+    let event_payload = &payload[offset..];
 
     match event_type {
         EVENT_TYPE_PAGE_VIEW => {
@@ -28,7 +25,7 @@ pub(crate) fn parse_page_view_event(
 ) -> Result<PageViewEvent, String> {
     let mut offset = 0usize;
 
-    let event_time_millis = read_i64_le(payload, &mut offset)?;
+    let event_time_millis = read_long(payload, &mut offset, "event_time_millis")?;
     let path = read_utf8_string(payload, &mut offset, 2048, "path")?;
     let referrer = read_optional_utf8_string(payload, &mut offset, 4096, "referrer")?;
 
@@ -49,7 +46,7 @@ pub(crate) fn parse_keepalive_event(
     payload: &[u8],
 ) -> Result<KeepAliveEvent, String> {
     let mut offset = 0usize;
-    let event_time_millis = read_i64_le(payload, &mut offset)?;
+    let event_time_millis = read_long(payload, &mut offset, "event_time_millis")?;
 
     if offset != payload.len() {
         return Err("payload has trailing bytes".to_string());
@@ -61,24 +58,51 @@ pub(crate) fn parse_keepalive_event(
     })
 }
 
-fn read_i64_le(payload: &[u8], offset: &mut usize) -> Result<i64, String> {
-    if payload.len().saturating_sub(*offset) < 8 {
-        return Err("missing i64 field".to_string());
-    }
-    let mut bytes = [0u8; 8];
-    bytes.copy_from_slice(&payload[*offset..*offset + 8]);
-    *offset += 8;
-    Ok(i64::from_le_bytes(bytes))
+fn read_int(payload: &[u8], offset: &mut usize, field_name: &str) -> Result<i32, String> {
+    let value = read_long(payload, offset, field_name)?;
+    i32::try_from(value).map_err(|_| format!("{field_name} exceeds int range"))
 }
 
-fn read_u16_le(payload: &[u8], offset: &mut usize) -> Result<u16, String> {
-    if payload.len().saturating_sub(*offset) < 2 {
-        return Err("missing u16 field".to_string());
+fn read_long(payload: &[u8], offset: &mut usize, field_name: &str) -> Result<i64, String> {
+    let encoded = read_var_u64(payload, offset, field_name)?;
+    Ok(((encoded >> 1) as i64) ^ -((encoded & 1) as i64))
+}
+
+fn read_var_u64(payload: &[u8], offset: &mut usize, field_name: &str) -> Result<u64, String> {
+    let mut value = 0u64;
+    for byte_index in 0..10usize {
+        let byte = *payload
+            .get(*offset)
+            .ok_or_else(|| format!("{field_name} is truncated"))?;
+        *offset = (*offset).saturating_add(1);
+
+        if byte_index == 9 && byte & 0xfe != 0 {
+            return Err(format!("{field_name} exceeds long range"));
+        }
+        value |= u64::from(byte & 0x7f) << (byte_index * 7);
+        if byte & 0x80 == 0 {
+            return Ok(value);
+        }
     }
-    let mut bytes = [0u8; 2];
-    bytes.copy_from_slice(&payload[*offset..*offset + 2]);
-    *offset += 2;
-    Ok(u16::from_le_bytes(bytes))
+    Err(format!("{field_name} exceeds long range"))
+}
+
+fn read_string_length(
+    payload: &[u8],
+    offset: &mut usize,
+    max_len: usize,
+    field_name: &str,
+) -> Result<usize, String> {
+    let field_len = read_long(payload, offset, field_name)?;
+    if field_len < 0 {
+        return Err(format!("{field_name} length cannot be negative"));
+    }
+    let field_len = usize::try_from(field_len)
+        .map_err(|_| format!("{field_name} length exceeds platform range"))?;
+    if field_len > max_len {
+        return Err(format!("{field_name} exceeds max length"));
+    }
+    Ok(field_len)
 }
 
 fn read_utf8_string(
@@ -87,12 +111,9 @@ fn read_utf8_string(
     max_len: usize,
     field_name: &str,
 ) -> Result<String, String> {
-    let field_len = read_u16_le(payload, offset)? as usize;
+    let field_len = read_string_length(payload, offset, max_len, field_name)?;
     if field_len == 0 {
         return Err(format!("{field_name} cannot be empty"));
-    }
-    if field_len > max_len {
-        return Err(format!("{field_name} exceeds max length"));
     }
     if payload.len().saturating_sub(*offset) < field_len {
         return Err(format!("{field_name} bytes are truncated"));
@@ -112,12 +133,9 @@ fn read_optional_utf8_string(
     max_len: usize,
     field_name: &str,
 ) -> Result<Option<String>, String> {
-    let field_len = read_u16_le(payload, offset)? as usize;
+    let field_len = read_string_length(payload, offset, max_len, field_name)?;
     if field_len == 0 {
         return Ok(None);
-    }
-    if field_len > max_len {
-        return Err(format!("{field_name} exceeds max length"));
     }
     if payload.len().saturating_sub(*offset) < field_len {
         return Err(format!("{field_name} bytes are truncated"));
