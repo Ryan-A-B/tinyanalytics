@@ -22,11 +22,11 @@ Copy `browser/tinyanalytics-v0.autotrack.js` to your website assets and include 
   - `history.replaceState`
   - browser `popstate`
   - hash route changes
-- Script sends binary payloads to `POST /v0/events` (single event route).
-- Script creates a session via `POST /v0/sessions` on init.
-- While the page is visible, the script sends keepalive heartbeats through `POST /v0/events` every 20s.
+- Script creates a session via `POST /sessions` on init.
+- Script sends binary payloads to `POST /sessions/{session_id}/events`.
+- While the page is visible, the script sends keepalive heartbeats through the session event route every 20s.
 - Event bodies are capped at 1 KiB. Oversized page-view events are dropped by the script and rejected by the service.
-- `data-endpoint` can be base URL (`https://analytics.example.com`) or full event endpoint.
+- `data-endpoint` is the TinyAnalytics base URL, such as `https://analytics.example.com`.
 - If `data-endpoint` is missing, same-origin is used.
 - `data-include-referrer=\"false\"` disables referrer tracking.
 - `data-write-token` is required when backend auth is enabled.

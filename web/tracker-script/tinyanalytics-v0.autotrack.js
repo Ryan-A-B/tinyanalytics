@@ -62,21 +62,18 @@
 
   function normalizeBaseEndpoint(value) {
     var trimmed = value;
-    if (trimmed.endsWith("/v0/events/page_view")) {
-      return trimmed.slice(0, -"/v0/events/page_view".length);
-    }
     if (trimmed.charAt(trimmed.length - 1) === "/") {
       return trimmed.slice(0, -1);
     }
     return trimmed;
   }
 
-  function eventEndpointPath() {
-    return withWriteToken(endpointBase + "/v0/events");
+  function eventEndpointPath(sessionIdValue) {
+    return withWriteToken(endpointBase + "/sessions/" + sessionIdValue.toString() + "/events");
   }
 
   function sessionEndpointPath() {
-    return withWriteToken(endpointBase + "/v0/sessions");
+    return withWriteToken(endpointBase + "/sessions");
   }
 
   function withWriteToken(url) {
@@ -106,19 +103,16 @@
     return encoded;
   }
 
-  function encodePageViewPayload(eventTimeMillis, sessionIdValue, path, referrer) {
+  function encodePageViewPayload(eventTimeMillis, path, referrer) {
     var pathBytes = encodeUtf8WithLimit(path, 2048, "path");
     var referrerBytes = encodeUtf8WithLimit(referrer, 4096, "referrer");
 
-    var payloadSize = 8 + 8 + 2 + pathBytes.length + 2 + referrerBytes.length;
+    var payloadSize = 8 + 2 + pathBytes.length + 2 + referrerBytes.length;
     var payload = new Uint8Array(payloadSize);
     var dataView = new DataView(payload.buffer);
     var offset = 0;
 
     dataView.setBigInt64(offset, BigInt(eventTimeMillis), true);
-    offset += 8;
-
-    dataView.setBigUint64(offset, sessionIdValue, true);
     offset += 8;
 
     dataView.setUint16(offset, pathBytes.length, true);
@@ -137,11 +131,10 @@
     return wrapped;
   }
 
-  function encodeKeepalivePayload(eventTimeMillis, sessionIdValue) {
-    var payload = new Uint8Array(16);
+  function encodeKeepalivePayload(eventTimeMillis) {
+    var payload = new Uint8Array(8);
     var dataView = new DataView(payload.buffer);
     dataView.setBigInt64(0, BigInt(eventTimeMillis), true);
-    dataView.setBigUint64(8, sessionIdValue, true);
     return wrapEventPayload(EVENT_TYPE_KEEPALIVE, payload);
   }
 
@@ -273,8 +266,8 @@
     if (sessionId === 0n) {
       return Promise.resolve({ ok: false, status: 410 });
     }
-    var payload = encodeKeepalivePayload(nowMillis(), sessionId);
-    return sendBinary(eventEndpointPath(), payload, false);
+    var payload = encodeKeepalivePayload(nowMillis());
+    return sendBinary(eventEndpointPath(sessionId), payload, false);
   }
 
   function scheduleKeepalive() {
@@ -339,8 +332,8 @@
     if (sessionId === 0n) {
       return Promise.resolve({ ok: false, status: 410 });
     }
-    var payload = encodePageViewPayload(nowMillis(), sessionId, path, referrer);
-    return sendBinary(eventEndpointPath(), payload, true);
+    var payload = encodePageViewPayload(nowMillis(), path, referrer);
+    return sendBinary(eventEndpointPath(sessionId), payload, true);
   }
 
   function patchHistoryMethod(methodName) {

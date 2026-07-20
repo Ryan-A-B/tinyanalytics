@@ -1,5 +1,5 @@
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
@@ -18,8 +18,11 @@ const MAX_INGEST_BODY_BYTES: usize = 1024;
 
 pub(crate) fn build_router(state: AppState) -> Router {
     Router::new()
-        .route("/v0/sessions", post(handle_create_session).options(handle_options))
-        .route("/v0/events", post(handle_events).options(handle_options))
+        .route("/sessions", post(handle_create_session).options(handle_options))
+        .route(
+            "/sessions/:session_id/events",
+            post(handle_events).options(handle_options),
+        )
         .layer(DefaultBodyLimit::max(MAX_INGEST_BODY_BYTES))
         .layer(
             CorsLayer::new()
@@ -72,6 +75,7 @@ async fn handle_create_session(
 
 async fn handle_events(
     State(state): State<AppState>,
+    Path(session_id): Path<u64>,
     headers: HeaderMap,
     Query(query): Query<AccessTokenQuery>,
     body: Bytes,
@@ -85,7 +89,7 @@ async fn handle_events(
         return response;
     }
 
-    let ingest_event = match parse_ingest_event(&body) {
+    let ingest_event = match parse_ingest_event(session_id, &body) {
         Ok(event) => event,
         Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
     };

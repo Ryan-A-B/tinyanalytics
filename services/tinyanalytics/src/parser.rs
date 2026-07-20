@@ -3,7 +3,7 @@ use crate::models::{IngestEvent, KeepAliveEvent, PageViewEvent};
 const EVENT_TYPE_PAGE_VIEW: u8 = 1;
 const EVENT_TYPE_KEEPALIVE: u8 = 2;
 
-pub(crate) fn parse_ingest_event(payload: &[u8]) -> Result<IngestEvent, String> {
+pub(crate) fn parse_ingest_event(session_id: u64, payload: &[u8]) -> Result<IngestEvent, String> {
     if payload.is_empty() {
         return Err("missing event_type".to_string());
     }
@@ -12,17 +12,23 @@ pub(crate) fn parse_ingest_event(payload: &[u8]) -> Result<IngestEvent, String> 
     let event_payload = &payload[1..];
 
     match event_type {
-        EVENT_TYPE_PAGE_VIEW => parse_page_view_event(event_payload).map(IngestEvent::PageView),
-        EVENT_TYPE_KEEPALIVE => parse_keepalive_event(event_payload).map(IngestEvent::KeepAlive),
+        EVENT_TYPE_PAGE_VIEW => {
+            parse_page_view_event(session_id, event_payload).map(IngestEvent::PageView)
+        }
+        EVENT_TYPE_KEEPALIVE => {
+            parse_keepalive_event(session_id, event_payload).map(IngestEvent::KeepAlive)
+        }
         _ => Err("unsupported event_type".to_string()),
     }
 }
 
-pub(crate) fn parse_page_view_event(payload: &[u8]) -> Result<PageViewEvent, String> {
+pub(crate) fn parse_page_view_event(
+    session_id: u64,
+    payload: &[u8],
+) -> Result<PageViewEvent, String> {
     let mut offset = 0usize;
 
     let event_time_millis = read_i64_le(payload, &mut offset)?;
-    let session_id = read_u64_le(payload, &mut offset)?;
     let path = read_utf8_string(payload, &mut offset, 2048, "path")?;
     let referrer = read_optional_utf8_string(payload, &mut offset, 4096, "referrer")?;
 
@@ -38,10 +44,12 @@ pub(crate) fn parse_page_view_event(payload: &[u8]) -> Result<PageViewEvent, Str
     })
 }
 
-pub(crate) fn parse_keepalive_event(payload: &[u8]) -> Result<KeepAliveEvent, String> {
+pub(crate) fn parse_keepalive_event(
+    session_id: u64,
+    payload: &[u8],
+) -> Result<KeepAliveEvent, String> {
     let mut offset = 0usize;
     let event_time_millis = read_i64_le(payload, &mut offset)?;
-    let session_id = read_u64_le(payload, &mut offset)?;
 
     if offset != payload.len() {
         return Err("payload has trailing bytes".to_string());
@@ -71,16 +79,6 @@ fn read_u16_le(payload: &[u8], offset: &mut usize) -> Result<u16, String> {
     bytes.copy_from_slice(&payload[*offset..*offset + 2]);
     *offset += 2;
     Ok(u16::from_le_bytes(bytes))
-}
-
-fn read_u64_le(payload: &[u8], offset: &mut usize) -> Result<u64, String> {
-    if payload.len().saturating_sub(*offset) < 8 {
-        return Err("missing u64 field".to_string());
-    }
-    let mut bytes = [0u8; 8];
-    bytes.copy_from_slice(&payload[*offset..*offset + 8]);
-    *offset += 8;
-    Ok(u64::from_le_bytes(bytes))
 }
 
 fn read_utf8_string(

@@ -21,8 +21,8 @@ ANALYTICS_JWT_SECRET=development-secret cargo run -- serve
 
 Endpoints:
 
-- `POST /v0/sessions`: create a session
-- `POST /v0/events`: ingest a binary page view or heartbeat
+- `POST /sessions`: create a session
+- `POST /sessions/{session_id}/events`: append a binary page view or heartbeat to a session
 
 The former summary routes are no longer served by ingress. Reporting belongs in a separate projection process.
 

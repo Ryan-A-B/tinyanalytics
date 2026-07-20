@@ -7,7 +7,7 @@ All routes require a write token through `access_token` or a bearer authorizatio
 ### Create session
 
 ```text
-POST /v0/sessions
+POST /sessions
 ```
 
 The response contains:
@@ -26,7 +26,7 @@ The service returns `429` if no session slot is available.
 ### Ingest event
 
 ```text
-POST /v0/events
+POST /sessions/{session_id}/events
 Content-Type: application/octet-stream
 ```
 
@@ -40,16 +40,16 @@ The first byte is the event type:
 Page-view payload fields, little-endian:
 
 1. `event_time_millis: i64`
-2. `session_id: u64`
-3. `path_length: u16`
-4. UTF-8 path bytes
-5. `referrer_length: u16`
-6. optional UTF-8 referrer bytes
+2. `path_length: u16`
+3. UTF-8 path bytes
+4. `referrer_length: u16`
+5. optional UTF-8 referrer bytes
 
 Heartbeat payload fields, little-endian:
 
 1. `event_time_millis: i64`
-2. `session_id: u64`
+
+The session ID comes from the request path and is not repeated in either binary event body.
 
 Page views return `202`. Heartbeats return the session ID and renewed expiry.
 

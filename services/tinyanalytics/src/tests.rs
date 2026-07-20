@@ -6,6 +6,8 @@ use std::time::Duration;
 use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};
 use fs2::FileExt;
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
 use tower::ServiceExt;
 
 use crate::auth::{create_token, AccessScope, AuthConfig};
@@ -22,20 +24,29 @@ static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn encode_page_view_payload(
     event_time_millis: i64,
-    session_id: u64,
     path: &str,
     referrer: Option<&str>,
 ) -> Vec<u8> {
     let path_bytes = path.as_bytes();
     let referrer_bytes = referrer.unwrap_or("").as_bytes();
-    let mut payload = Vec::with_capacity(20 + path_bytes.len() + referrer_bytes.len());
+    let mut payload = Vec::with_capacity(12 + path_bytes.len() + referrer_bytes.len());
     payload.extend_from_slice(&event_time_millis.to_le_bytes());
-    payload.extend_from_slice(&session_id.to_le_bytes());
     payload.extend_from_slice(&(path_bytes.len() as u16).to_le_bytes());
     payload.extend_from_slice(path_bytes);
     payload.extend_from_slice(&(referrer_bytes.len() as u16).to_le_bytes());
     payload.extend_from_slice(referrer_bytes);
     payload
+}
+
+fn encode_keepalive_payload(event_time_millis: i64) -> Vec<u8> {
+    event_time_millis.to_le_bytes().to_vec()
+}
+
+fn random_ascii(rng: &mut StdRng, length: usize) -> String {
+    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789-_";
+    (0..length)
+        .map(|_| ALPHABET[rng.gen_range(0..ALPHABET.len())] as char)
+        .collect()
 }
 
 fn test_directory(label: &str) -> PathBuf {
@@ -109,14 +120,13 @@ fn read_only_completed_session(root: &Path) -> (PathBuf, String) {
 }
 
 #[test]
-fn parse_page_view_event_parses_session_payload() {
+fn parse_page_view_event_uses_session_id_from_route() {
     let payload = encode_page_view_payload(
         1_700_000_000_000,
-        123,
         "/pricing",
         Some("https://example.com"),
     );
-    let event = parse_page_view_event(&payload).expect("payload should parse");
+    let event = parse_page_view_event(123, &payload).expect("payload should parse");
     assert_eq!(event.event_time_millis, 1_700_000_000_000);
     assert_eq!(event.session_id, 123);
     assert_eq!(event.path, "/pricing");
@@ -124,13 +134,12 @@ fn parse_page_view_event_parses_session_payload() {
 }
 
 #[test]
-fn parse_page_view_event_requires_session_id() {
+fn parse_page_view_event_requires_event_time() {
     let mut payload = Vec::new();
-    payload.extend_from_slice(&1_700_000_000_000i64.to_le_bytes());
     payload.extend_from_slice(&1u16.to_le_bytes());
     payload.push(b'/');
     payload.extend_from_slice(&0u16.to_le_bytes());
-    assert!(parse_page_view_event(&payload).is_err());
+    assert!(parse_page_view_event(123, &payload).is_err());
 }
 
 #[test]
@@ -201,7 +210,7 @@ async fn http_rejects_payloads_over_one_kibibyte() {
 
     let request = Request::builder()
         .method("POST")
-        .uri(format!("/v0/events?access_token={token}"))
+        .uri(format!("/sessions/123/events?access_token={token}"))
         .header("content-type", "application/octet-stream")
         .body(Body::from(vec![0u8; 1025]))
         .expect("request should build");
@@ -210,7 +219,7 @@ async fn http_rejects_payloads_over_one_kibibyte() {
 
     let within_limit_request = Request::builder()
         .method("POST")
-        .uri(format!("/v0/events?access_token={token}"))
+        .uri(format!("/sessions/123/events?access_token={token}"))
         .header("content-type", "application/octet-stream")
         .body(Body::from(vec![0u8; 1024]))
         .expect("request should build");
@@ -246,7 +255,7 @@ async fn http_rejects_new_session_at_capacity() {
     let request = || {
         Request::builder()
             .method("POST")
-            .uri(format!("/v0/sessions?access_token={token}"))
+            .uri(format!("/sessions?access_token={token}"))
             .body(Body::empty())
             .expect("request should build")
     };
@@ -291,7 +300,7 @@ async fn http_page_view_is_published_on_shutdown() {
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri(format!("/v0/sessions?access_token={token}"))
+                .uri(format!("/sessions?access_token={token}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -313,7 +322,6 @@ async fn http_page_view_is_published_on_shutdown() {
         1,
         encode_page_view_payload(
             now_utc_millis(),
-            session_id,
             "/from-http",
             Some("https://example.com"),
         ),
@@ -322,7 +330,9 @@ async fn http_page_view_is_published_on_shutdown() {
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri(format!("/v0/events?access_token={token}"))
+                .uri(format!(
+                    "/sessions/{session_id}/events?access_token={token}"
+                ))
                 .header("content-type", "application/octet-stream")
                 .body(Body::from(event_body))
                 .unwrap(),
@@ -346,6 +356,121 @@ async fn http_page_view_is_published_on_shutdown() {
         }));
     assert!(contents.contains("\"path\":\"/from-http\""));
     assert_eq!(contents.lines().count(), 3);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn randomized_http_events_round_trip_to_session_jsonl() {
+    let root = test_directory("randomized_http_round_trip");
+    let mut storage = StorageRuntime::open(root.clone()).expect("storage should open");
+    let sessions = create_registry(&storage, 1, Duration::from_secs(60));
+    let auth_config = test_auth_config();
+    let token = test_write_token(&auth_config);
+    let app = build_router(AppState {
+        sessions: sessions.clone(),
+        auth_config,
+    });
+
+    let create_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/sessions?access_token={token}"))
+                .body(Body::empty())
+                .expect("session request should build"),
+        )
+        .await
+        .expect("session request should complete");
+    assert_eq!(create_response.status(), StatusCode::OK);
+    let create_body = to_bytes(create_response.into_body(), 4096)
+        .await
+        .expect("session response should be readable");
+    let create_json: serde_json::Value =
+        serde_json::from_slice(&create_body).expect("session response should be JSON");
+    let session_id = create_json["session_id"]
+        .as_u64()
+        .expect("session id should be present");
+
+    let mut rng = StdRng::seed_from_u64(0x5449_4e59_414e_414c);
+    let mut expected_page_views = Vec::new();
+    let mut ping_count = 0usize;
+    for _ in 0..256 {
+        let event_time = 1_800_000_000_000i64 + rng.gen_range(0..1_000_000i64);
+        let (event_type, payload, expected_status) = if rng.gen_ratio(1, 5) {
+            ping_count = ping_count.saturating_add(1);
+            (2, encode_keepalive_payload(event_time), StatusCode::OK)
+        } else {
+            let path_length = rng.gen_range(1..=240);
+            let path = format!("/{}", random_ascii(&mut rng, path_length));
+            let referrer = if rng.gen_bool(0.6) {
+                let referrer_length = rng.gen_range(1..=180);
+                Some(format!(
+                    "https://ref.example/{}",
+                    random_ascii(&mut rng, referrer_length)
+                ))
+            } else {
+                None
+            };
+            let payload = encode_page_view_payload(event_time, &path, referrer.as_deref());
+            expected_page_views.push((event_time, path, referrer));
+            (1, payload, StatusCode::ACCEPTED)
+        };
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/sessions/{session_id}/events?access_token={token}"
+                    ))
+                    .header("content-type", "application/octet-stream")
+                    .body(Body::from(wrap_http_event(event_type, payload)))
+                    .expect("event request should build"),
+            )
+            .await
+            .expect("event request should complete");
+        assert_eq!(response.status(), expected_status);
+    }
+    assert!(ping_count > 0);
+    assert!(!expected_page_views.is_empty());
+
+    sessions
+        .shutdown(Duration::from_secs(2))
+        .await
+        .expect("sessions should shut down");
+    storage.shutdown().await.expect("storage should shut down");
+
+    let (_, contents) = read_only_completed_session(&root);
+    let records = contents
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("record should be JSON"))
+        .collect::<Vec<_>>();
+    assert_eq!(records.len(), expected_page_views.len() + 2);
+    assert_eq!(records[0]["type"], "session_started");
+    assert_eq!(records[0]["session_id"], session_id);
+
+    for (index, (expected_time, expected_path, expected_referrer)) in
+        expected_page_views.iter().enumerate()
+    {
+        let record = &records[index + 1];
+        assert_eq!(record["type"], "page_view");
+        assert_eq!(record["ingestion_sequence"], (index + 1) as u64);
+        assert_eq!(record["event_time"], *expected_time);
+        assert_eq!(record["path"], expected_path.as_str());
+        match expected_referrer {
+            Some(referrer) => assert_eq!(record["referrer"], referrer.as_str()),
+            None => assert!(record["referrer"].is_null()),
+        }
+    }
+
+    let ended = records.last().expect("session should end");
+    assert_eq!(ended["type"], "session_ended");
+    assert_eq!(
+        ended["ingestion_sequence"],
+        (expected_page_views.len() + 1) as u64
+    );
     let _ = std::fs::remove_dir_all(root);
 }
 
