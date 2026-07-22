@@ -137,14 +137,22 @@ async fn ttl_and_shutdown_append_server_terminals() {
 fn event_kind_is_not_needed_to_route_bytes() { let event = crate::models::ValidatedEvent { kind: EventKind::PageView, encoded: Bytes::from_static(b"opaque") }; assert_eq!(event.encoded, b"opaque"[..]); }
 
 #[test]
-fn reusable_buffer_identity_survives_complete_reset() {
+fn abandonment_removes_temp_files_and_retains_buffer() {
     let root = directory("buffer_identity");
     let runtime = StorageRuntime::open(root.clone()).unwrap();
-    let mut journal = runtime.handle().create_journal(4096);
+    let mut journal = runtime.handle().create_journal(8);
     let identity = journal.buffer_identity();
-    journal.reset(id(1), 0).unwrap();
-    journal.append_event(&vec![7; 3000]).unwrap();
+    let session_id = id(1);
+    let spool_path = root.join("temp").join(format!("{session_id}.events"));
+    let publishing_path = root.join("temp").join(format!("{session_id}.block"));
+    journal.reset(session_id, 0).unwrap();
+    journal.append_event(&[7; 16]).unwrap();
+    std::fs::write(&publishing_path, b"partial block").unwrap();
+    assert!(spool_path.exists());
+    assert!(publishing_path.exists());
     journal.abandon();
+    assert!(!spool_path.exists());
+    assert!(!publishing_path.exists());
     assert_eq!(journal.buffer_identity(), identity);
     drop(runtime); let _ = std::fs::remove_dir_all(root);
 }

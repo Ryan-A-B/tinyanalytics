@@ -6,7 +6,7 @@ The channel topology is one bounded handler-to-supervisor MPSC, one bounded work
 
 An idle worker receives `Activate`, clears its retained buffer, records the server receipt time and IDs, and appends the exact client create event. Events reset the 60-second TTL; empty pings reset it without adding an object. A client terminal, timeout, or shutdown causes `RequestClose`. The supervisor removes routing, changes the worker to closing, and sends `CloseGranted` through the same FIFO mailbox. A client terminal discards commands preceding the grant after itself. Timeout and shutdown closures retain admitted page views preceding the grant. The terminal is appended exactly once and last.
 
-Workers reuse their allocation after publication or a recoverable session storage failure. Unexpected worker return or panic is fatal to the service. Graceful shutdown first stops HTTP intake, then shuts down and joins every worker inside the configured ten-second total bound.
+Workers reuse their allocation after publication or a recoverable session storage failure. Recoverable abandonment drops open handles and removes that session's spool and publishing files; locked startup cleanup remains the fallback after crashes or failed deletion. Unexpected worker return or panic is fatal to the service. Graceful shutdown first stops HTTP intake, then shuts down and joins every worker inside the configured ten-second total bound.
 
 ## Storage
 

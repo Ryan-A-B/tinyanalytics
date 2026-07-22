@@ -211,7 +211,11 @@ impl SessionJournal {
 
     pub(crate) fn abandon(&mut self) {
         self.spool_file.take();
+        let spool_path = self.spool_path.take();
+        let publishing_path = self.publishing_path.take();
         self.clear_logical();
+        remove_abandoned_file(spool_path.as_deref());
+        remove_abandoned_file(publishing_path.as_deref());
     }
 
     fn clear_logical(&mut self) {
@@ -263,6 +267,15 @@ impl SessionJournal {
             .write_all(&self.buffer)?;
         self.buffer.clear();
         Ok(())
+    }
+}
+
+fn remove_abandoned_file(path: Option<&std::path::Path>) {
+    let Some(path) = path else { return };
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => eprintln!("failed to remove abandoned temporary file {}: {error}", path.display()),
     }
 }
 

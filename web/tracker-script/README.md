@@ -4,7 +4,7 @@ The tracker is designed primarily for single-page applications. One document own
 
 ## Install (Single Script)
 
-Copy `browser/tinyanalytics-v0.autotrack.js` to your website assets and include it:
+Copy `web/tracker-script/tinyanalytics-v0.autotrack.js` to your website assets and include it:
 
 ```html
 <script
@@ -35,6 +35,6 @@ Copy `browser/tinyanalytics-v0.autotrack.js` to your website assets and include 
 - Event bodies use Avro-style zig-zag variable-length integers and long-prefixed UTF-8 strings, without an embedded schema. A page view is timestamp, union branch `3`, path, then referrer.
 - `data-endpoint` is the TinyAnalytics base URL, such as `https://analytics.example.com`.
 - If `data-endpoint` is missing, same-origin is used.
-- `data-include-referrer=\"false\"` disables referrer tracking.
+- `data-include-referrer="false"` disables referrer tracking.
 - `data-write-token` is required when backend auth is enabled.
 - A `404` response marks the session inactive and allows recreation. A `503` is transient ingress incapacity and is distinct from external `429` rate limiting.
