@@ -1,63 +1,89 @@
 (function () {
   "use strict";
 
-  var summaryUrl = "http://localhost:9000/v0/summary?bucket=1h&index=0";
-  var readToken =
-    typeof window.TINYANALYTICS_READ_TOKEN === "string" ? window.TINYANALYTICS_READ_TOKEN : "";
-  if (readToken) {
-    summaryUrl += "&access_token=" + encodeURIComponent(readToken);
-  }
-  var refreshIntervalMillis = 2000;
+  var routes = {
+    home: {
+      title: "Home",
+      description: "A small site that behaves like a production single-page application.",
+      content: "Use the navigation above. The URL and content change without loading a new document.",
+    },
+    pricing: {
+      title: "Pricing",
+      description: "Simple plans for small, self-hosted analytics deployments.",
+      content: "Route changes are tracked as page views inside the current document session.",
+    },
+    docs: {
+      title: "Docs",
+      description: "Install one tracker and let it observe your client-side router.",
+      content: "TinyAnalytics instruments pushState, replaceState, popstate, and hashchange navigation.",
+    },
+    about: {
+      title: "About",
+      description: "TinyAnalytics is a write-only ingress for privacy-conscious websites.",
+      content: "The session ends with the document lifecycle, not when the SPA changes routes.",
+    },
+  };
 
+  var routeLabelElement = document.getElementById("route-label");
+  var routeTitleElement = document.getElementById("route-title");
+  var routeDescriptionElement = document.getElementById("route-description");
+  var routeContentElement = document.getElementById("route-content");
   var currentPathElement = document.getElementById("current-path");
-  var summaryMetaElement = document.getElementById("summary-meta");
-  var summaryOutputElement = document.getElementById("summary-output");
+  var documentStatusElement = document.getElementById("document-status");
+  var routeLinks = Array.prototype.slice.call(document.querySelectorAll("[data-route]"));
+  var documentStartedAt = new Date().toLocaleTimeString();
 
-  function setCurrentPath() {
-    if (!currentPathElement) {
-      return;
-    }
+  function currentRouteName() {
+    var requestedRoute = new URL(window.location.href).searchParams.get("page") || "home";
+    return Object.prototype.hasOwnProperty.call(routes, requestedRoute)
+      ? requestedRoute
+      : "home";
+  }
+
+  function render() {
+    var routeName = currentRouteName();
+    var route = routes[routeName];
+
+    document.title = "TinyAnalytics SPA Example - " + route.title;
+    routeLabelElement.textContent = "Client-side route";
+    routeTitleElement.textContent = route.title;
+    routeDescriptionElement.textContent = route.description;
+    routeContentElement.textContent = route.content;
     currentPathElement.textContent =
       window.location.pathname + window.location.search + window.location.hash;
-  }
+    documentStatusElement.textContent =
+      "This document loaded at " + documentStartedAt + " and remains active across routes.";
 
-  function formatSummary(summary) {
-    return JSON.stringify(summary, null, 2);
-  }
-
-  async function fetchSummary() {
-    var response = await fetch(summaryUrl, {
-      method: "GET",
-      credentials: "omit",
-      cache: "no-store",
+    routeLinks.forEach(function (link) {
+      var isActive = link.getAttribute("data-route") === routeName;
+      link.classList.toggle("active", isActive);
+      if (isActive) {
+        link.setAttribute("aria-current", "page");
+      } else {
+        link.removeAttribute("aria-current");
+      }
     });
-    if (!response.ok) {
-      throw new Error("Summary request failed with status " + response.status);
-    }
-    return response.json();
   }
 
-  async function refreshSummary() {
-    if (!summaryOutputElement) {
-      return;
-    }
-    try {
-      var summary = await fetchSummary();
-      summaryOutputElement.textContent = formatSummary(summary);
-      if (summaryMetaElement) {
-        summaryMetaElement.textContent = "Last refresh: " + new Date().toLocaleTimeString();
+  routeLinks.forEach(function (link) {
+    link.addEventListener("click", function (event) {
+      if (
+        event.defaultPrevented ||
+        event.button !== 0 ||
+        event.metaKey ||
+        event.ctrlKey ||
+        event.shiftKey ||
+        event.altKey
+      ) {
+        return;
       }
-    } catch (error) {
-      summaryOutputElement.textContent = String(error);
-      if (summaryMetaElement) {
-        summaryMetaElement.textContent = "Last refresh failed";
-      }
-    }
-  }
 
-  setCurrentPath();
-  void refreshSummary();
-  window.setInterval(function () {
-    void refreshSummary();
-  }, refreshIntervalMillis);
+      event.preventDefault();
+      window.history.pushState({}, "", link.href);
+      render();
+    });
+  });
+
+  window.addEventListener("popstate", render);
+  render();
 })();

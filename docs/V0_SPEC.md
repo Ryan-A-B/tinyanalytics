@@ -1,155 +1,32 @@
-# Tiny Analytics V0 Spec (True MVP)
+# TinyAnalytics ingress contract
 
-## 1) Goal
+All API responses include `Cache-Control: no-store`. All routes require a write JWT through `access_token` or `Authorization: Bearer`. Request bodies are limited to 512 bytes before parsing. Client event timestamps must be within two minutes of server receipt time.
 
-Ship the smallest usable analytics service:
+Events start with Avro-style zig-zag `event_time_millis: long` and `event_type: int`. Strings are UTF-8 prefixed by a zig-zag `long` byte length.
 
-- Track page views only.
-- Keep memory bounded and low.
-- Use binary ingest and JSON query.
-- No cookies, no IP storage, anonymous only.
+## Create
 
-## 2) Out of Scope for V0
+`POST /sessions` accepts one complete client-authored branch-1 event: timestamp, type `1`, 16 fixed client-ID bytes, and 16 fixed session-ID bytes. IDs must be nonzero. The exact body becomes the first stored object. A new session or exact active retry returns `201`; conflicting reuse returns `409`; no capacity returns `503`.
 
-- Sessions/visits
-- Unique visitors
-- Bounce rate
-- Duration tracking
-- Funnels
-- Browser/OS/device dimensions
-- Offsite continuation
+## Events
 
-## 3) Data Model
+`POST /sessions/{session_id}/events` accepts either:
 
-Single event type: `page_view`.
+- Branch `3`: timestamp, path string, referrer string. Empty referrer means none.
+- Branch `2`: timestamp and reason int. Clients may use `2` visibility change or `3` page hide. Reasons `1` timeout and `4` shutdown are server-only.
 
-Per event fields (binary ingest payload):
+Accepted mailbox admission returns `202`. Unknown, closing, or closed sessions return `404`. A full supervisor or worker queue returns `503`. Ingress never returns `429`.
 
-- `event_time_millis: u64`
-- `path_len: u16`
-- `path_utf8_bytes: [u8; path_len]`
-- `referrer_len: u16` (`0` if absent)
-- `referrer_utf8_bytes: [u8; referrer_len]`
+`POST /sessions/{session_id}/ping` requires an empty body, returns `202` on admission, resets TTL, and stores nothing. There is no separate close route.
 
-Hashing happens on the server:
-
-- server computes internal `HashLenKey` (`u64 hash + u16 len`) for storage and aggregation
-- client sends full string values
-
-## 4) API
-
-## 4.1 Ingest (Binary)
-
-`POST /v0/events/page_view`
-
-Binary payload:
+## Completed block
 
 ```text
-PageViewEventV0 {
-  event_time_millis: u64
-  path_len: u16
-  path_utf8_bytes: [u8; path_len]
-  referrer_len: u16
-  referrer_utf8_bytes: [u8; referrer_len]
-}
+object_count: long
+payload_size: long
+objects: payload_size bytes
 ```
 
-Response:
+Objects use branches `1` session created, `2` session ended, and `3` page view. Client bodies are retained byte-for-byte. Timeout and shutdown terminals use server time. Every published block has exactly one terminal object last.
 
-- `202 Accepted` on success
-- `400` on malformed payload
-- `429` when ingest queue is full
-
-## 4.2 Query (JSON)
-
-Query selector format:
-
-- `bucket`: bucket size (`1h` for V0)
-- `index`: relative bucket index
-  - `0` = current open bucket
-  - `-1` = previous closed bucket
-  - `-2` = two buckets ago
-
-Examples:
-
-- current hour: `bucket=1h&index=0`
-- last hour: `bucket=1h&index=-1`
-
-`GET /v0/summary?bucket=1h&index=-1`
-
-Response:
-
-```json
-{
-  "total_page_views": 12345,
-  "pages": {
-    "/": 4000,
-    "/pricing": 2500,
-    "/docs": 1200
-  }
-}
-```
-
-## 5) Aggregation and Storage
-
-- Aggregate into 1-hour buckets only for V0.
-- Keep in-memory current-hour counters in fixed-capacity maps.
-- Flush to SQLite periodically (for example every 5s) and on shutdown.
-
-SQLite tables:
-
-```sql
-CREATE TABLE IF NOT EXISTS dictionary_values (
-  key_hash INTEGER NOT NULL,
-  key_len INTEGER NOT NULL,
-  value_text TEXT NOT NULL,
-  first_seen_millis INTEGER NOT NULL,
-  PRIMARY KEY (key_hash, key_len)
-);
-
-CREATE TABLE IF NOT EXISTS pageviews_hourly (
-  bucket_start_millis INTEGER NOT NULL,
-  path_hash INTEGER NOT NULL,
-  path_len INTEGER NOT NULL,
-  page_views INTEGER NOT NULL,
-  PRIMARY KEY (bucket_start_millis, path_hash, path_len)
-);
-
-CREATE TABLE IF NOT EXISTS totals_hourly (
-  bucket_start_millis INTEGER PRIMARY KEY,
-  total_page_views INTEGER NOT NULL
-);
-```
-
-Implementation note:
-
-- `summary` includes both total and per-page counts.
-- `pageviews_hourly` and `totals_hourly` are both required in V0.
-
-## 6) Retention
-
-- No retention policy in V0.
-- Data cleanup/compaction is deferred to V1.
-
-## 7) Runtime Defaults
-
-```text
-max_ingest_queue = 4096
-sqlite_flush_interval_seconds = 5
-```
-
-## 8) Success Criteria
-
-- Ingest and query work end-to-end for page views.
-- Memory remains bounded under steady load.
-- Service can run with a small RAM budget (for example 32MB target envelope).
-
-## 9) V1 Upgrade Path
-
-After V0 is stable, add in order:
-
-1. Sessions/visits
-2. Unique visitors (HLL)
-3. Duration stats
-4. Funnels
-5. Dimension breakdowns (browser/OS/device)
+Publication writes `temp/{session_id}.block` and atomically renames it to `sessions/YYYY/MM/DD/T{HHMMSS}-{session_id}.avro`, using UTC server create-receipt time. Appearance under `sessions` means complete and immutable.

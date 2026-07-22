@@ -18,6 +18,21 @@ header h1 {
   margin: 0 0 8px;
 }
 
+header p {
+  max-width: 680px;
+  line-height: 1.55;
+}
+
+.eyebrow,
+.route-label {
+  color: #52698f;
+  font-size: 0.78rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  margin-bottom: 6px;
+  text-transform: uppercase;
+}
+
 .nav {
   display: flex;
   gap: 12px;
@@ -34,12 +49,54 @@ header h1 {
   border-radius: 8px;
 }
 
+.nav a:hover,
+.nav a.active {
+  background: #143067;
+  border-color: #143067;
+  color: #fff;
+}
+
 .card {
   background: #fff;
   border: 1px solid #e4e8f0;
   border-radius: 10px;
   padding: 14px;
   margin: 14px 0;
+}
+
+.route-card {
+  min-height: 190px;
+  padding: 24px;
+}
+
+.route-card h2 {
+  font-size: 2rem;
+  margin: 0 0 10px;
+}
+
+.route-card p,
+.route-card div,
+.status-grid p {
+  line-height: 1.55;
+}
+
+.status-grid {
+  display: grid;
+  gap: 14px;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+}
+
+.status-grid .card {
+  margin: 0;
+}
+
+.status-grid h2 {
+  font-size: 1rem;
+  margin-top: 0;
+}
+
+code {
+  overflow-wrap: anywhere;
 }
 
 pre {

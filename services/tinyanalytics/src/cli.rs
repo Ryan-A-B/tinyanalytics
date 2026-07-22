@@ -32,12 +32,7 @@ fn run_tui() -> Result<(), String> {
     let theme = ColorfulTheme::default();
 
     loop {
-        let menu_options = vec![
-            "Create write token",
-            "Create read token",
-            "Check token",
-            "Exit",
-        ];
+        let menu_options = vec!["Create write token", "Check token", "Exit"];
 
         let selection = Select::with_theme(&theme)
             .with_prompt("tinyanalytics TUI")
@@ -51,9 +46,6 @@ fn run_tui() -> Result<(), String> {
                 create_token_flow(&auth_config, "write")?;
             }
             1 => {
-                create_token_flow(&auth_config, "read")?;
-            }
-            2 => {
                 check_token_flow(&auth_config)?;
             }
             _ => break,

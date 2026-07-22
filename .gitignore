@@ -1,10 +1,4 @@
 target/
 **/target/
 services/tinyanalytics/data/
-*.db
-*.db-shm
-*.db-wal
-*.sqlite
-*.sqlite3
-services/tinyanalytics/analytics_v0.db*
 .env

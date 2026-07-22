@@ -1,210 +1,185 @@
-use std::collections::HashMap;
+use std::time::Duration;
 
-use rand::random;
+use tokio::sync::mpsc;
+use tokio::time::{Instant, Sleep};
 
-use crate::models::{
-    CreateSessionOutput, CurrentBucketState, HashLenKey, KeepAliveEvent, KeepAliveOutput, SessionSlot,
-    SessionStore, TouchSessionOutput,
-};
+use crate::id::Id128;
+use crate::models::{EventKind, ValidatedEvent};
+use crate::parser::{encode_session_ended, SessionEndReason};
+use crate::storage::{now_utc_millis, SessionJournal};
 
-pub(crate) fn new_session_store(max_sessions: usize, ttl_millis: i64) -> SessionStore {
-    let mut slots = Vec::with_capacity(max_sessions);
-    let mut free_slot_indices = Vec::with_capacity(max_sessions);
-    for slot_index in 0..max_sessions {
-        slots.push(SessionSlot {
-            in_use: false,
-            session_id: 0,
-            started_at_millis: 0,
-            last_seen_millis: 0,
-            expires_at_millis: 0,
-            page_view_count: 0,
-            visit_counted: false,
-            entry_page_key: None,
-            entry_referrer_key: None,
-        });
-        free_slot_indices.push(slot_index);
-    }
+pub(crate) type WorkerId = usize;
 
-    SessionStore {
-        ttl_millis,
-        slots,
-        free_slot_indices,
-        session_to_slot_index: HashMap::with_capacity(max_sessions),
-    }
+#[derive(Debug)]
+pub(crate) enum WorkerCommand {
+    Activate {
+        session_id: Id128,
+        client_id: Id128,
+        started_at_server_millis: i64,
+        session_created: ValidatedEvent,
+    },
+    Event(ValidatedEvent),
+    Ping,
+    CloseGranted,
+    Shutdown,
 }
 
-pub(crate) fn create_session(
-    _current_bucket_state: &mut CurrentBucketState,
-    session_store: &mut SessionStore,
-    event_time_millis: i64,
-) -> Result<CreateSessionOutput, String> {
-    let free_slot_index = match session_store.free_slot_indices.pop() {
-        Some(value) => value,
-        None => return Err("session capacity reached".to_string()),
-    };
-
-    let mut session_id = 0u64;
-    for _ in 0..8 {
-        let candidate = random::<u64>() & ((1u64 << 53) - 1);
-        if candidate != 0 && !session_store.session_to_slot_index.contains_key(&candidate) {
-            session_id = candidate;
-            break;
-        }
-    }
-    if session_id == 0 {
-        session_store.free_slot_indices.push(free_slot_index);
-        return Err("failed generating session id".to_string());
-    }
-
-    let expires_at_millis = event_time_millis.saturating_add(session_store.ttl_millis);
-    let slot = &mut session_store.slots[free_slot_index];
-    slot.in_use = true;
-    slot.session_id = session_id;
-    slot.started_at_millis = event_time_millis;
-    slot.last_seen_millis = event_time_millis;
-    slot.expires_at_millis = expires_at_millis;
-    slot.page_view_count = 0;
-
-    session_store
-        .session_to_slot_index
-        .insert(session_id, free_slot_index);
-
-    Ok(CreateSessionOutput {
-        session_id,
-        expires_at_millis,
-        ttl_seconds: session_store.ttl_millis / 1000,
-        heartbeat_interval_seconds: 5,
-    })
+#[derive(Debug)]
+pub(crate) enum WorkerEvent {
+    RequestClose { worker_id: WorkerId, session_id: Id128 },
+    Available { worker_id: WorkerId },
 }
 
-pub(crate) fn keepalive_session(
-    session_store: &mut SessionStore,
-    event: KeepAliveEvent,
-) -> Result<KeepAliveOutput, String> {
-    let _ = touch_session(
-        session_store,
-        event.session_id,
-        event.event_time_millis,
-        false,
-        None,
-        None,
-    )?;
-
-    let slot_index = match session_store.session_to_slot_index.get(&event.session_id) {
-        Some(value) => *value,
-        None => return Err("session not found".to_string()),
-    };
-    let slot = &session_store.slots[slot_index];
-
-    Ok(KeepAliveOutput {
-        session_id: slot.session_id,
-        expires_at_millis: slot.expires_at_millis,
-    })
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CloseMode {
+    Client,
+    Timeout,
+    Shutdown,
 }
 
-pub(crate) fn touch_session(
-    session_store: &mut SessionStore,
-    session_id: u64,
-    event_time_millis: i64,
-    increment_page_view: bool,
-    entry_page_key: Option<HashLenKey>,
-    entry_referrer_key: Option<HashLenKey>,
-) -> Result<TouchSessionOutput, String> {
-    let slot_index = match session_store.session_to_slot_index.get(&session_id) {
-        Some(value) => *value,
-        None => return Err("session not found".to_string()),
-    };
-
-    let slot = &mut session_store.slots[slot_index];
-    if event_time_millis > slot.expires_at_millis {
-        return Err("session expired".to_string());
-    }
-
-    if event_time_millis > slot.last_seen_millis {
-        slot.last_seen_millis = event_time_millis;
-    }
-    slot.expires_at_millis = slot.last_seen_millis.saturating_add(session_store.ttl_millis);
-    let mut output = TouchSessionOutput {
-        new_visit_counted: false,
-        entry_page_key: None,
-        entry_referrer_key: None,
-    };
-
-    if increment_page_view {
-        if !slot.visit_counted {
-            slot.visit_counted = true;
-            slot.entry_page_key = entry_page_key;
-            slot.entry_referrer_key = entry_referrer_key;
-            output.new_visit_counted = true;
-            output.entry_page_key = entry_page_key;
-            output.entry_referrer_key = entry_referrer_key;
-        }
-        slot.page_view_count = slot.page_view_count.saturating_add(1);
-    }
-
-    Ok(output)
-}
-
-pub(crate) fn expire_sessions(
-    current_bucket_state: &mut CurrentBucketState,
-    session_store: &mut SessionStore,
-    now_millis: i64,
+pub(crate) async fn run_worker(
+    worker_id: WorkerId,
+    mut journal: SessionJournal,
+    ttl: Duration,
+    mut commands: mpsc::Receiver<WorkerCommand>,
+    events: mpsc::Sender<WorkerEvent>,
 ) -> Result<(), String> {
-    let mut expired_session_ids = Vec::new();
-    for (session_id, slot_index) in &session_store.session_to_slot_index {
-        let slot = &session_store.slots[*slot_index];
-        if slot.in_use && slot.expires_at_millis <= now_millis {
-            expired_session_ids.push(*session_id);
+    loop {
+        let Some(command) = commands.recv().await else { return Err("worker mailbox closed".to_string()) };
+        match command {
+            WorkerCommand::Activate { session_id, client_id, started_at_server_millis, session_created } => {
+                journal.reset(session_id, started_at_server_millis)?;
+                if let Err(error) = journal.append_event(&session_created.encoded) {
+                    if close_failed(worker_id, session_id, &mut commands, &events, &mut journal, &error).await? { return Ok(()); }
+                    continue;
+                }
+                if run_active(worker_id, session_id, client_id, ttl, &mut commands, &events, &mut journal).await? {
+                    return Ok(());
+                }
+            }
+            WorkerCommand::Shutdown => return Ok(()),
+            _ => return Err("idle worker received invalid command".to_string()),
         }
     }
-
-    for session_id in expired_session_ids {
-        finalize_session(current_bucket_state, session_store, session_id)?;
-    }
-
-    Ok(())
 }
 
-pub(crate) fn finalize_session(
-    current_bucket_state: &mut CurrentBucketState,
-    session_store: &mut SessionStore,
-    session_id: u64,
-) -> Result<(), String> {
-    let slot_index = match session_store.session_to_slot_index.remove(&session_id) {
-        Some(value) => value,
-        None => return Ok(()),
-    };
-
-    let slot = &mut session_store.slots[slot_index];
-    if !slot.in_use {
-        session_store.free_slot_indices.push(slot_index);
-        return Ok(());
+async fn run_active(
+    worker_id: WorkerId,
+    session_id: Id128,
+    _client_id: Id128,
+    ttl: Duration,
+    commands: &mut mpsc::Receiver<WorkerCommand>,
+    events: &mpsc::Sender<WorkerEvent>,
+    journal: &mut SessionJournal,
+) -> Result<bool, String> {
+    let mut timer = Box::pin(tokio::time::sleep(ttl));
+    loop {
+        tokio::select! {
+            command = commands.recv() => {
+                match command.ok_or_else(|| "worker mailbox closed".to_string())? {
+                    WorkerCommand::Event(event) if event.kind == EventKind::PageView => {
+                        if let Err(error) = journal.append_event(&event.encoded) {
+                            return close_failed(worker_id, session_id, commands, events, journal, &error).await;
+                        }
+                        reset_timer(&mut timer, ttl);
+                    }
+                    WorkerCommand::Event(event) if event.kind == EventKind::SessionEnded => {
+                        return close_session(worker_id, session_id, CloseMode::Client, Some(event), commands, events, journal).await;
+                    }
+                    WorkerCommand::Ping => reset_timer(&mut timer, ttl),
+                    WorkerCommand::Shutdown => {
+                        return close_session(worker_id, session_id, CloseMode::Shutdown, None, commands, events, journal).await;
+                    }
+                    _ => return Err("active worker received invalid command".to_string()),
+                }
+            }
+            _ = &mut timer => {
+                return close_session(worker_id, session_id, CloseMode::Timeout, None, commands, events, journal).await;
+            }
+        }
     }
+}
 
-    let session_duration_seconds = ((slot.last_seen_millis.saturating_sub(slot.started_at_millis)) / 1000)
-        .max(0)
-        .min(u16::MAX as i64) as u64;
-    let is_bounce = slot.page_view_count <= 1;
-    if slot.visit_counted {
-        current_bucket_state.completed_visits = current_bucket_state.completed_visits.saturating_add(1);
-        current_bucket_state.total_visit_duration_seconds = current_bucket_state
-            .total_visit_duration_seconds
-            .saturating_add(session_duration_seconds);
-        if is_bounce {
-            current_bucket_state.bounce_visits = current_bucket_state.bounce_visits.saturating_add(1);
+async fn close_session(
+    worker_id: WorkerId,
+    session_id: Id128,
+    mode: CloseMode,
+    client_terminal: Option<ValidatedEvent>,
+    commands: &mut mpsc::Receiver<WorkerCommand>,
+    events: &mpsc::Sender<WorkerEvent>,
+    journal: &mut SessionJournal,
+) -> Result<bool, String> {
+    events.send(WorkerEvent::RequestClose { worker_id, session_id }).await
+        .map_err(|_| "worker lifecycle channel closed".to_string())?;
+    let mut stop_after_close = mode == CloseMode::Shutdown;
+    let mut failed = false;
+    loop {
+        match commands.recv().await.ok_or_else(|| "worker mailbox closed before close grant".to_string())? {
+            WorkerCommand::CloseGranted => break,
+            WorkerCommand::Shutdown => stop_after_close = true,
+            WorkerCommand::Event(event) if !failed && mode != CloseMode::Client && event.kind == EventKind::PageView => {
+                if let Err(error) = journal.append_event(&event.encoded) {
+                    eprintln!("worker {worker_id} session {session_id} failed while closing: {error}");
+                    journal.abandon();
+                    failed = true;
+                }
+            }
+            _ => {}
         }
     }
 
-    slot.in_use = false;
-    slot.session_id = 0;
-    slot.started_at_millis = 0;
-    slot.last_seen_millis = 0;
-    slot.expires_at_millis = 0;
-    slot.page_view_count = 0;
-    slot.visit_counted = false;
-    slot.entry_page_key = None;
-    slot.entry_referrer_key = None;
-    session_store.free_slot_indices.push(slot_index);
+    if failed {
+        if stop_after_close { return Ok(true); }
+        events.send(WorkerEvent::Available { worker_id }).await
+            .map_err(|_| "worker lifecycle channel closed".to_string())?;
+        return Ok(false);
+    }
+    let terminal = match mode {
+        CloseMode::Client => client_terminal.expect("client closure has terminal event").encoded.to_vec(),
+        CloseMode::Timeout => encode_session_ended(now_utc_millis(), SessionEndReason::Timeout),
+        CloseMode::Shutdown => encode_session_ended(now_utc_millis(), SessionEndReason::Shutdown),
+    };
+    let result = journal.append_event(&terminal).and_then(|_| journal.finish());
+    if let Err(error) = result {
+        eprintln!("worker {worker_id} session {session_id} publication failed: {error}");
+        journal.abandon();
+    }
+    if stop_after_close {
+        Ok(true)
+    } else {
+        events.send(WorkerEvent::Available { worker_id }).await
+            .map_err(|_| "worker lifecycle channel closed".to_string())?;
+        Ok(false)
+    }
+}
 
-    Ok(())
+async fn close_failed(
+    worker_id: WorkerId,
+    session_id: Id128,
+    commands: &mut mpsc::Receiver<WorkerCommand>,
+    events: &mpsc::Sender<WorkerEvent>,
+    journal: &mut SessionJournal,
+    error: &str,
+) -> Result<bool, String> {
+    eprintln!("worker {worker_id} session {session_id} failed: {error}");
+    events.send(WorkerEvent::RequestClose { worker_id, session_id }).await
+        .map_err(|_| "worker lifecycle channel closed".to_string())?;
+    let mut stopping = false;
+    loop {
+        match commands.recv().await.ok_or_else(|| "worker mailbox closed before close grant".to_string())? {
+            WorkerCommand::CloseGranted => break,
+            WorkerCommand::Shutdown => stopping = true,
+            _ => {}
+        }
+    }
+    journal.abandon();
+    if !stopping {
+        events.send(WorkerEvent::Available { worker_id }).await
+            .map_err(|_| "worker lifecycle channel closed".to_string())?;
+    }
+    Ok(stopping)
+}
+
+fn reset_timer(timer: &mut std::pin::Pin<Box<Sleep>>, ttl: Duration) {
+    timer.as_mut().reset(Instant::now() + ttl);
 }

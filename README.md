@@ -1,93 +1,64 @@
-# tinyanalytics monorepo
+# TinyAnalytics
 
-## Structure
+TinyAnalytics is a small, self-hosted analytics ingress for websites that do not want to send telemetry to a cloud analytics provider.
 
-- `services/tinyanalytics`: Rust backend service (V0)
-- `web/tracker-script`: drop-in browser tracking script
-- `docs`: design and spec documents
+The ingress is intentionally write-only. It stores each completed session as one immutable binary object block and publishes it by moving it from a temporary directory into a date-partitioned session directory. A separate process can periodically compile reporting projections.
 
-## Run service (local)
+## Repository structure
+
+- `services/tinyanalytics`: Rust ingress service
+- `web/tracker-script`: drop-in browser tracker
+- `docs`: storage and API contracts
+
+The latest measured release baseline is in `docs/MEMORY_BENCHMARK.md`.
+
+## Run locally
 
 ```bash
-source "$HOME/.cargo/env"
 cd services/tinyanalytics
-cargo run -- serve
+ANALYTICS_JWT_SECRET=development-secret cargo run -- serve
 ```
 
-## CLI modes
+Endpoints:
 
-```bash
-# Run API server
-cargo run -- serve
+- `POST /sessions`: create a session
+- `POST /sessions/{session_id}/events`: append a page view or client terminal event
+- `POST /sessions/{session_id}/ping`: renew a session without appending an event
 
-# Open interactive token TUI
-cargo run -- tui
+The former summary routes are no longer served by ingress. Reporting belongs in a separate projection process.
+
+## Configuration
+
+- `ANALYTICS_JWT_SECRET`: required token signing secret
+- `ANALYTICS_HOST`: bind host, default `0.0.0.0`
+- `ANALYTICS_PORT`: bind port, default `9000`
+- `ANALYTICS_DATA_DIR`: storage root, default `./data`
+Ingress tuning is owned by startup code: 32 persistent workers, 256 KiB per reusable buffer, eight commands per worker, a 60-second TTL, two minutes of client clock skew, and 512-byte event bodies. Operational host, port, data path, and JWT secret remain environment settings. Browser pings remain fixed at 20 seconds.
+
+Binary event bodies use Avro-style primitive encodings without an embedded or published schema: zig-zag variable-length `int` and `long` values, and UTF-8 strings prefixed by a `long` byte length. Union branches are `1` session created, `2` session ended, and `3` page view. An empty page-view referrer means no referrer.
+
+## Storage
+
+Session files use the session's UTC start date:
+
+```text
+data/
+  temp/{session_id}.events
+  temp/{session_id}.block
+  sessions/YYYY/MM/DD/T{HHMMSS}-{session_id}.avro
 ```
 
-Service endpoints:
+The partition and filename time use the session's UTC start time. The `.avro` suffix denotes Avro-style binary primitives; these files are not Avro Object Container Files and contain no embedded schema.
 
-- `POST /v0/sessions` create session
-- `POST /v0/events` binary ingest for all event types (single route)
-- `GET /v0/summary?bucket=1h&index=0` summary JSON
-- `GET /v0/summary/range?bucket=1h&start_index=-23&end_index=0` summary range JSON
+Each completed file contains `long object_count`, `long payload_size`, the exact client-authored session-created body, accepted page views, and exactly one terminal object. Explicit terminals are client-authored; timeout and shutdown terminals are server-authored. At close, ingress writes the header and payload to a temporary block, closes it, and atomically renames it into `sessions`.
 
-Auth env vars:
+Publication uses successful direct writes followed by file-handle close. It does not call `fsync` or promise recovery from sudden power loss.
 
-- `ANALYTICS_JWT_SECRET` is required and signs/verifies access tokens
-- create/check tokens via `cargo run -- tui`
+Only one ingress process can own a storage root. A second process fails startup while the operating-system lock is held.
 
-## Docker (single container)
+At startup, after acquiring the storage-root lock, ingress removes every orphan under `temp` and recreates the directory. Temporary sessions are never recovered.
 
-```bash
-./build.sh
-./run.sh
-```
-
-`./build.sh` defaults to `tinyanalytics:v0`.
-
-`./run.sh` defaults to `tinyanalytics:v0` on port `9000` and mounts:
-
-- `./services/tinyanalytics/data:/app/data`
-
-## Dev stack (backend + example site)
-
-```bash
-# optionally copy and edit .env to overrride for dev
-cp .env.example .env
-./dev.sh
-```
-
-This starts:
-
-- backend API on `http://localhost:9000`
-- example static site on `http://localhost:9201/example-test/index.html`
-
-The dev Compose backend uses the container's internal `/app/data` and does not bind-mount the host `data` directory.
-
-## Summary range API
-
-Examples:
-
-```bash
-# Last 24 hourly buckets
-GET /v0/summary/range?bucket=1h&preset=last_24h&access_token=...
-
-# Buckets since UTC midnight today
-GET /v0/summary/range?bucket=1h&preset=today&access_token=...
-
-# Explicit range
-GET /v0/summary/range?bucket=1h&start_index=-23&end_index=0&access_token=...
-```
-
-Rules:
-
-- `bucket` must be `1h`
-- indices are relative to current hour bucket (`0` is current, `-1` is previous)
-- `start_index <= end_index <= 0`
-
-## Browser install
-
-Use `web/tracker-script/tinyanalytics-v0.autotrack.js` from your site:
+## Browser tracker
 
 ```html
 <script
@@ -95,16 +66,17 @@ Use `web/tracker-script/tinyanalytics-v0.autotrack.js` from your site:
   src="/assets/tinyanalytics-v0.autotrack.js"
   data-endpoint="https://analytics.example.com"
   data-include-referrer="true"
+  data-write-token="YOUR_WRITE_TOKEN"
 ></script>
 ```
 
-## Frontend test page
+The tracker is SPA-first. It stores a durable random client ID and generates one fresh session ID per document session. History API and hash route changes append page views without replacing that session. It sends the complete create event, page views with keepalive fetch, empty 20-second visible-page pings, and terminal events to the event endpoint using Beacon with a fetch fallback. `404` means inactive and `503` means transient ingress capacity.
 
-Use `web/example-test/index.html` as a manual integration harness.
+## Docker
 
-It:
+```bash
+./build.sh
+ANALYTICS_JWT_SECRET=replace-with-a-long-random-secret ./run.sh
+```
 
-- is now a small multi-page site (`index`, `pricing`, `docs`, `about`)
-- auto-tracks page views on every page load/navigation
-- auto-refreshes `GET /v0/summary?bucket=1h&index=0` and displays JSON output
-- expects tokens in page placeholders (`REPLACE_WITH_READ_TOKEN`, `REPLACE_WITH_WRITE_TOKEN`)
+The container stores data under `/app/data`.

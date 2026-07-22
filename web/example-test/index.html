@@ -3,11 +3,8 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>TinyAnalytics Example - Home</title>
+    <title>TinyAnalytics SPA Example</title>
     <link rel="stylesheet" href="./styles.css" />
-    <script>
-      window.TINYANALYTICS_READ_TOKEN = "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJhY2Nlc3MiOiJyZWFkIiwic3ViamVjdCI6ImxvY2FsaG9zdDo5MjAxIiwiaWF0IjoxNzc1MDA3OTYyfQ.gVqhhCKSejkCE1ehGHvK-u4xaPN2CHTqyyL7oyW9yAA";
-    </script>
     <script
       defer
       src="../tracker-script/tinyanalytics-v0.autotrack.js"
@@ -21,26 +18,41 @@
   <body>
     <main class="container">
       <header>
-        <h1>TinyAnalytics Example Site</h1>
-        <p>Every page view is tracked automatically. Summary refreshes automatically every 2s.</p>
+        <p class="eyebrow">TinyAnalytics test application</p>
+        <h1>Single-page analytics example</h1>
+        <p>
+          These routes render inside one document. Each navigation records a page
+          view while the same TinyAnalytics session remains active.
+        </p>
       </header>
 
-      <nav class="nav">
-        <a href="./index.html">Home</a>
-        <a href="./pricing.html">Pricing</a>
-        <a href="./docs.html">Docs</a>
-        <a href="./about.html">About</a>
+      <nav class="nav" aria-label="Example routes">
+        <a href="./?page=home" data-route="home">Home</a>
+        <a href="./?page=pricing" data-route="pricing">Pricing</a>
+        <a href="./?page=docs" data-route="docs">Docs</a>
+        <a href="./?page=about" data-route="about">About</a>
       </nav>
 
-      <section class="card">
-        <h2>Current Page</h2>
-        <p id="current-path"></p>
+      <section class="card route-card" aria-live="polite">
+        <p class="route-label" id="route-label"></p>
+        <h2 id="route-title"></h2>
+        <p id="route-description"></p>
+        <div id="route-content"></div>
       </section>
 
-      <section class="card">
-        <h2>Live Summary (bucket=1h, index=0)</h2>
-        <p id="summary-meta"></p>
-        <pre id="summary-output">Loading...</pre>
+      <section class="status-grid" aria-label="SPA tracking state">
+        <article class="card">
+          <h2>Current route</h2>
+          <code id="current-path"></code>
+        </article>
+        <article class="card">
+          <h2>Document session</h2>
+          <p id="document-status"></p>
+        </article>
+        <article class="card">
+          <h2>Ingress</h2>
+          <p>Write-only. Open the browser console to see tracker activity.</p>
+        </article>
       </section>
     </main>
   </body>
