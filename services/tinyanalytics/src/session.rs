@@ -112,28 +112,14 @@ async fn close_session(
     events.send(WorkerEvent::RequestClose { worker_id, session_id }).await
         .map_err(|_| "worker lifecycle channel closed".to_string())?;
     let mut stop_after_close = mode == CloseMode::Shutdown;
-    let mut failed = false;
     loop {
         match commands.recv().await.ok_or_else(|| "worker mailbox closed before close grant".to_string())? {
             WorkerCommand::CloseGranted => break,
             WorkerCommand::Shutdown => stop_after_close = true,
-            WorkerCommand::Event(event) if !failed && mode != CloseMode::Client && event.kind == EventKind::PageView => {
-                if let Err(error) = journal.append_event(&event.encoded) {
-                    eprintln!("worker {worker_id} session {session_id} failed while closing: {error}");
-                    journal.abandon();
-                    failed = true;
-                }
-            }
             _ => {}
         }
     }
 
-    if failed {
-        if stop_after_close { return Ok(true); }
-        events.send(WorkerEvent::Available { worker_id }).await
-            .map_err(|_| "worker lifecycle channel closed".to_string())?;
-        return Ok(false);
-    }
     let terminal = match mode {
         CloseMode::Client => client_terminal.expect("client closure has terminal event").encoded.to_vec(),
         CloseMode::Timeout => encode_session_ended(now_utc_millis(), SessionEndReason::Timeout),
@@ -182,4 +168,61 @@ async fn close_failed(
 
 fn reset_timer(timer: &mut std::pin::Pin<Box<Sleep>>, ttl: Duration) {
     timer.as_mut().reset(Instant::now() + ttl);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{close_session, CloseMode, WorkerCommand, WorkerEvent};
+    use crate::id::Id128;
+    use crate::models::{EventKind, ValidatedEvent};
+    use crate::parser::read_long;
+    use crate::storage::StorageRuntime;
+    use axum::body::Bytes;
+    use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn event_after_close_request_is_discarded() {
+        let root = std::env::temp_dir().join(format!(
+            "tinyanalytics_close_discard_{}_{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let storage = StorageRuntime::open(root.clone()).expect("storage should open");
+        let session_id = Id128::from_bytes([1; 16]).expect("session id should be valid");
+        let mut journal = storage.handle().create_journal(1024);
+        journal.reset(session_id, 0).expect("journal should reset");
+        journal.append_event(b"created").expect("create event should append");
+
+        let (command_sender, mut command_receiver) = mpsc::channel(8);
+        let (event_sender, mut event_receiver) = mpsc::channel(8);
+        command_sender.send(WorkerCommand::Event(ValidatedEvent {
+            kind: EventKind::PageView,
+            encoded: Bytes::from_static(b"late page view"),
+        })).await.expect("late event should queue");
+        command_sender.send(WorkerCommand::CloseGranted).await
+            .expect("close grant should queue");
+
+        let stopping = close_session(
+            0,
+            session_id,
+            CloseMode::Timeout,
+            None,
+            &mut command_receiver,
+            &event_sender,
+            &mut journal,
+        ).await.expect("close should succeed");
+        assert!(!stopping);
+        assert!(matches!(event_receiver.recv().await, Some(WorkerEvent::RequestClose { .. })));
+        assert!(matches!(event_receiver.recv().await, Some(WorkerEvent::Available { .. })));
+
+        let completed = root.join(format!(
+            "sessions/1970/01/01/T000000-{session_id}.avro"
+        ));
+        let bytes = std::fs::read(completed).expect("completed block should exist");
+        let mut offset = 0;
+        assert_eq!(read_long(&bytes, &mut offset, "object_count").unwrap(), 2);
+
+        drop(storage);
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
