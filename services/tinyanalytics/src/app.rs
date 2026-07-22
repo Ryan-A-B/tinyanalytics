@@ -24,7 +24,7 @@ pub async fn run_from_env() -> Result<(), String> {
         worker_mailbox_capacity: 8,
         supervisor_request_capacity: 32,
         worker_event_capacity: 32,
-        max_event_body_bytes: 512,
+        max_event_body_bytes: 1024,
         session_ttl: Duration::from_secs(60),
         max_clock_skew: Duration::from_secs(120),
         shutdown_timeout: Duration::from_secs(10),

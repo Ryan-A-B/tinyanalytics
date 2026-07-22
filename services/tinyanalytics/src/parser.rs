@@ -7,6 +7,13 @@ pub(crate) const EVENT_TYPE_SESSION_CREATED: i32 = 1;
 pub(crate) const EVENT_TYPE_SESSION_ENDED: i32 = 2;
 pub(crate) const EVENT_TYPE_PAGE_VIEW: i32 = 3;
 
+const MAX_PATH_BYTES: usize = 2048;
+const MAX_REFERRER_BYTES: usize = 4096;
+const MAX_USER_AGENT_BYTES: usize = 256;
+const MAX_LANGUAGE_BYTES: usize = 64;
+const MAX_TIMEZONE_BYTES: usize = 64;
+const MAX_DEVICE_DIMENSION: i32 = 65535;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SessionEndReason {
     Timeout = 1,
@@ -34,7 +41,6 @@ impl SessionEndReason {
 pub(crate) struct PageViewEventRef<'a> {
     pub(crate) event_time_millis: i64,
     pub(crate) path: &'a str,
-    pub(crate) referrer: Option<&'a str>,
 }
 
 pub(crate) struct CreateEvent {
@@ -50,6 +56,13 @@ pub(crate) enum StoredEventRef<'a> {
         event_time_millis: i64,
         client_id: Id128,
         session_id: Id128,
+        path: &'a str,
+        referrer: Option<&'a str>,
+        user_agent: Option<&'a str>,
+        language: Option<&'a str>,
+        timezone: Option<&'a str>,
+        device_width: i32,
+        device_height: i32,
     },
     SessionEnded {
         event_time_millis: i64,
@@ -69,8 +82,7 @@ pub(crate) fn validate_event(
     let event_type = read_int(&payload, &mut offset, "event_type")?;
     let kind = match event_type {
         EVENT_TYPE_PAGE_VIEW => {
-            read_utf8_string(&payload, &mut offset, 2048, "path")?;
-            read_optional_utf8_string(&payload, &mut offset, 4096, "referrer")?;
+            read_utf8_string(&payload, &mut offset, MAX_PATH_BYTES, "path")?;
             EventKind::PageView
         }
         EVENT_TYPE_SESSION_ENDED => {
@@ -99,6 +111,13 @@ pub(crate) fn validate_create_event(
     }
     let client_id = read_id(&payload, &mut offset, "client_id")?;
     let session_id = read_id(&payload, &mut offset, "session_id")?;
+    read_utf8_string(&payload, &mut offset, MAX_PATH_BYTES, "path")?;
+    read_optional_utf8_string(&payload, &mut offset, MAX_REFERRER_BYTES, "referrer")?;
+    read_optional_utf8_string(&payload, &mut offset, MAX_USER_AGENT_BYTES, "user_agent")?;
+    read_optional_utf8_string(&payload, &mut offset, MAX_LANGUAGE_BYTES, "language")?;
+    read_optional_utf8_string(&payload, &mut offset, MAX_TIMEZONE_BYTES, "timezone")?;
+    read_device_dimension(&payload, &mut offset, "device_width")?;
+    read_device_dimension(&payload, &mut offset, "device_height")?;
     if offset != payload.len() {
         return Err("payload has trailing bytes".to_string());
     }
@@ -132,10 +151,24 @@ pub(crate) fn parse_stored_event_at<'a>(
             let mut client_id = [0u8; ID_BYTES];
             client_id.copy_from_slice(bytes);
             let session_id = read_id(payload, offset, "session_id")?;
+            let path = read_utf8_string(payload, offset, MAX_PATH_BYTES, "path")?;
+            let referrer = read_optional_utf8_string(payload, offset, MAX_REFERRER_BYTES, "referrer")?;
+            let user_agent = read_optional_utf8_string(payload, offset, MAX_USER_AGENT_BYTES, "user_agent")?;
+            let language = read_optional_utf8_string(payload, offset, MAX_LANGUAGE_BYTES, "language")?;
+            let timezone = read_optional_utf8_string(payload, offset, MAX_TIMEZONE_BYTES, "timezone")?;
+            let device_width = read_device_dimension(payload, offset, "device_width")?;
+            let device_height = read_device_dimension(payload, offset, "device_height")?;
             Ok(StoredEventRef::SessionCreated {
                 event_time_millis,
                 client_id: Id128::from_bytes(client_id)?,
                 session_id,
+                path,
+                referrer,
+                user_agent,
+                language,
+                timezone,
+                device_width,
+                device_height,
             })
         }
         EVENT_TYPE_SESSION_ENDED => {
@@ -153,12 +186,10 @@ pub(crate) fn parse_stored_event_at<'a>(
             })
         }
         EVENT_TYPE_PAGE_VIEW => {
-            let path = read_utf8_string(payload, offset, 2048, "path")?;
-            let referrer = read_optional_utf8_string(payload, offset, 4096, "referrer")?;
+            let path = read_utf8_string(payload, offset, MAX_PATH_BYTES, "path")?;
             Ok(StoredEventRef::PageView(PageViewEventRef {
                 event_time_millis,
                 path,
-                referrer,
             }))
         }
         _ => Err("unsupported event_type".to_string()),
@@ -170,6 +201,18 @@ fn read_id(payload: &[u8], offset: &mut usize, field_name: &str) -> Result<Id128
     let mut id = [0u8; ID_BYTES];
     id.copy_from_slice(bytes);
     Id128::from_bytes(id)
+}
+
+fn read_device_dimension(
+    payload: &[u8],
+    offset: &mut usize,
+    field_name: &str,
+) -> Result<i32, String> {
+    let value = read_int(payload, offset, field_name)?;
+    if !(0..=MAX_DEVICE_DIMENSION).contains(&value) {
+        return Err(format!("{field_name} must be between 0 and {MAX_DEVICE_DIMENSION}"));
+    }
+    Ok(value)
 }
 
 pub(crate) fn validate_clock_skew(
