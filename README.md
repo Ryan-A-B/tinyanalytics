@@ -33,9 +33,9 @@ The former summary routes are no longer served by ingress. Reporting belongs in 
 - `ANALYTICS_HOST`: bind host, default `0.0.0.0`
 - `ANALYTICS_PORT`: bind port, default `9000`
 - `ANALYTICS_DATA_DIR`: storage root, default `./data`
-Ingress tuning is owned by startup code: 32 persistent workers, 256 KiB per reusable buffer, eight commands per worker, a 60-second TTL, two minutes of client clock skew, and 512-byte event bodies. Operational host, port, data path, and JWT secret remain environment settings. Browser pings remain fixed at 20 seconds.
+Ingress tuning is owned by startup code: 32 persistent workers, 256 KiB per reusable buffer, eight commands per worker, a 60-second TTL, two minutes of client clock skew, and 1 KiB event bodies. Operational host, port, data path, and JWT secret remain environment settings. Browser pings remain fixed at 20 seconds.
 
-Binary event bodies use Avro-style primitive encodings without an embedded or published schema: zig-zag variable-length `int` and `long` values, and UTF-8 strings prefixed by a `long` byte length. Union branches are `1` session created, `2` session ended, and `3` page view. An empty page-view referrer means no referrer.
+Binary event bodies use Avro-style primitive encodings without an embedded or published schema: zig-zag variable-length `int` and `long` values, and UTF-8 strings prefixed by a `long` byte length. Union branches are `1` session created, `2` session ended, and `3` page view. The private development schema is [`docs/events.avsc`](docs/events.avsc).
 
 ## Storage
 

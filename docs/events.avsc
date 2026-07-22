@@ -1,0 +1,115 @@
+{
+  "type": "record",
+  "name": "Event",
+  "namespace": "dev.tinyanalytics.events",
+  "doc": "Development schema for TinyAnalytics' Avro-inspired event encoding. This schema is not embedded in or published with completed session blocks.",
+  "fields": [
+    {
+      "name": "event_time_millis",
+      "type": "long",
+      "doc": "Browser-authored Unix timestamp in milliseconds, except for server-authored terminal events."
+    },
+    {
+      "name": "details",
+      "doc": "The union branch index is the persisted event type.",
+      "type": [
+        "null",
+        {
+          "type": "record",
+          "name": "SessionCreated",
+          "doc": "The first event in a completed session block. Fields added after session_id extend the original branch-1 record.",
+          "fields": [
+            {
+              "name": "client_id",
+              "type": {
+                "type": "fixed",
+                "name": "Id128",
+                "size": 16
+              }
+            },
+            {
+              "name": "session_id",
+              "type": "Id128"
+            },
+            {
+              "name": "path",
+              "type": "string",
+              "default": "",
+              "doc": "Initial page path, query, and fragment. Empty only when resolving a legacy record that predates this field."
+            },
+            {
+              "name": "referrer",
+              "type": "string",
+              "default": "",
+              "doc": "Initial document referrer. Empty means no referrer or unavailable."
+            },
+            {
+              "name": "user_agent",
+              "type": "string",
+              "default": "",
+              "doc": "Raw browser user-agent string. Empty means unknown or unavailable."
+            },
+            {
+              "name": "language",
+              "type": "string",
+              "default": "",
+              "doc": "Browser's primary preferred language as a BCP 47 tag. Empty means unknown or unavailable."
+            },
+            {
+              "name": "timezone",
+              "type": "string",
+              "default": "",
+              "doc": "Browser runtime's configured IANA timezone identifier. Empty means unknown or unavailable."
+            },
+            {
+              "name": "device_width",
+              "type": "int",
+              "default": 0,
+              "doc": "Browser-reported screen width in CSS pixels. Zero means unknown or unavailable."
+            },
+            {
+              "name": "device_height",
+              "type": "int",
+              "default": 0,
+              "doc": "Browser-reported screen height in CSS pixels. Zero means unknown or unavailable."
+            }
+          ]
+        },
+        {
+          "type": "record",
+          "name": "SessionEnded",
+          "doc": "The final event in a completed session block.",
+          "fields": [
+            {
+              "name": "reason",
+              "type": {
+                "type": "enum",
+                "name": "SessionEndReason",
+                "symbols": [
+                  "RESERVED",
+                  "TIMEOUT",
+                  "VISIBILITY_CHANGE",
+                  "PAGE_HIDE",
+                  "SHUTDOWN"
+                ],
+                "default": "RESERVED"
+              },
+              "doc": "Ordinal 0 is reserved. Ordinals 1 through 4 match the persisted reason codes."
+            }
+          ]
+        },
+        {
+          "type": "record",
+          "name": "PageView",
+          "doc": "A page view after the initial page view embedded in SessionCreated.",
+          "fields": [
+            {
+              "name": "path",
+              "type": "string"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
