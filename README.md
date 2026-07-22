@@ -22,7 +22,7 @@ ANALYTICS_JWT_SECRET=development-secret cargo run -- serve
 Endpoints:
 
 - `POST /sessions`: create a session
-- `POST /sessions/{session_id}/events`: append a binary page view to a session
+- `POST /sessions/{session_id}/events`: append a page view or client terminal event
 - `POST /sessions/{session_id}/ping`: renew a session without appending an event
 
 The former summary routes are no longer served by ingress. Reporting belongs in a separate projection process.
@@ -33,12 +33,9 @@ The former summary routes are no longer served by ingress. Reporting belongs in 
 - `ANALYTICS_HOST`: bind host, default `0.0.0.0`
 - `ANALYTICS_PORT`: bind port, default `9000`
 - `ANALYTICS_DATA_DIR`: storage root, default `./data`
-- `ANALYTICS_MAX_SESSIONS`: active-session pool size, default `32`
-- `ANALYTICS_SESSION_TTL_SECONDS`: inactivity TTL, default and minimum `60`
+Ingress tuning is owned by startup code: 32 persistent workers, 256 KiB per reusable buffer, eight commands per worker, a 60-second TTL, two minutes of client clock skew, and 512-byte event bodies. Operational host, port, data path, and JWT secret remain environment settings. Browser pings remain fixed at 20 seconds.
 
-The browser heartbeat interval is fixed at 20 seconds. Each session channel holds eight commands and each HTTP event body is limited to 1 KiB.
-
-Binary event bodies use Avro-style primitive encodings without an embedded or published schema: zig-zag variable-length `int` and `long` values, and UTF-8 strings prefixed by a `long` byte length. A page view is `long timestamp`, `int type` (currently `0`), `string path`, then `string referrer`. An empty referrer means no referrer.
+Binary event bodies use Avro-style primitive encodings without an embedded or published schema: zig-zag variable-length `int` and `long` values, and UTF-8 strings prefixed by a `long` byte length. Union branches are `1` session created, `2` session ended, and `3` page view. An empty page-view referrer means no referrer.
 
 ## Storage
 
@@ -53,19 +50,13 @@ data/
 
 The partition and filename time use the session's UTC start time. The `.avro` suffix denotes Avro-style binary primitives; these files are not Avro Object Container Files and contain no embedded schema.
 
-Each completed file contains `long object_count`, `long payload_size`, then the accepted event bodies concatenated byte-for-byte. Ingress validates each incoming body and retains those same bytes, so publication does not re-encode events. At close, ingress writes the two-value header to a temporary block, copies the active event spool behind it, closes the file, and atomically renames it into `sessions`. Directory membership is therefore the publication contract: every file under `sessions` is complete and immutable.
+Each completed file contains `long object_count`, `long payload_size`, the exact client-authored session-created body, accepted page views, and exactly one terminal object. Explicit terminals are client-authored; timeout and shutdown terminals are server-authored. At close, ingress writes the header and payload to a temporary block, closes it, and atomically renames it into `sessions`.
 
 Publication uses successful direct writes followed by file-handle close. It does not call `fsync` or promise recovery from sudden power loss.
 
 Only one ingress process can own a storage root. A second process fails startup while the operating-system lock is held.
 
-## Orphan cleanup
-
-Unexpected process exit can leave files in `temp`. Cleanup is a separate one-shot command and defaults to the agreed ten-minute grace period. It skips files locked by live session owners:
-
-```bash
-cargo run -- cleanup --data-dir ./data
-```
+At startup, after acquiring the storage-root lock, ingress removes every orphan under `temp` and recreates the directory. Temporary sessions are never recovered.
 
 ## Browser tracker
 
@@ -79,7 +70,7 @@ cargo run -- cleanup --data-dir ./data
 ></script>
 ```
 
-The tracker sends a heartbeat every 20 seconds while the page is visible. A session expires after 60 seconds without accepted activity.
+The tracker is SPA-first. It stores a durable random client ID and generates one fresh session ID per document session. History API and hash route changes append page views without replacing that session. It sends the complete create event, page views with keepalive fetch, empty 20-second visible-page pings, and terminal events to the event endpoint using Beacon with a fetch fallback. `404` means inactive and `503` means transient ingress capacity.
 
 ## Docker
 

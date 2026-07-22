@@ -1,12 +1,9 @@
 use clap::{Parser, Subcommand};
 use dialoguer::{theme::ColorfulTheme, Input, Select};
-use std::path::PathBuf;
-use std::time::Duration;
 
 use crate::app::{load_auth_config_from_env, run_from_env};
 use crate::auth::{create_token, decode_token, parse_access_scope};
 use crate::storage::now_utc_millis;
-use crate::storage::remove_stale_temporary_files;
 
 #[derive(Parser)]
 #[command(name = "tinyanalytics")]
@@ -20,13 +17,6 @@ struct CommandLine {
 enum Command {
     Serve,
     Tui,
-    /// Remove old, unlocked session files from the temporary directory.
-    Cleanup {
-        #[arg(long)]
-        data_dir: Option<PathBuf>,
-        #[arg(long, default_value_t = 600)]
-        minimum_age_seconds: u64,
-    },
 }
 
 pub async fn run_from_cli() -> Result<(), String> {
@@ -34,22 +24,6 @@ pub async fn run_from_cli() -> Result<(), String> {
     match command_line.command {
         Command::Serve => run_from_env().await,
         Command::Tui => run_tui(),
-        Command::Cleanup {
-            data_dir,
-            minimum_age_seconds,
-        } => {
-            let data_dir = data_dir.unwrap_or_else(|| {
-                std::env::var("ANALYTICS_DATA_DIR")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|_| PathBuf::from("./data"))
-            });
-            let removed = remove_stale_temporary_files(
-                &data_dir,
-                Duration::from_secs(minimum_age_seconds),
-            )?;
-            println!("removed {removed} temporary session file(s)");
-            Ok(())
-        }
     }
 }
 
@@ -58,12 +32,7 @@ fn run_tui() -> Result<(), String> {
     let theme = ColorfulTheme::default();
 
     loop {
-        let menu_options = vec![
-            "Create write token",
-            "Create read token",
-            "Check token",
-            "Exit",
-        ];
+        let menu_options = vec!["Create write token", "Check token", "Exit"];
 
         let selection = Select::with_theme(&theme)
             .with_prompt("tinyanalytics TUI")
@@ -77,9 +46,6 @@ fn run_tui() -> Result<(), String> {
                 create_token_flow(&auth_config, "write")?;
             }
             1 => {
-                create_token_flow(&auth_config, "read")?;
-            }
-            2 => {
                 check_token_flow(&auth_config)?;
             }
             _ => break,

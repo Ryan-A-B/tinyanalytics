@@ -1,11 +1,12 @@
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fs2::FileExt;
 
+use crate::id::Id128;
 use crate::parser::encode_long;
 
 pub(crate) const SESSION_BUFFER_CAPACITY: usize = 256 * 1024;
@@ -25,11 +26,12 @@ pub(crate) struct StorageRuntime {
 
 pub(crate) struct SessionJournal {
     root: Arc<PathBuf>,
-    spool_path: PathBuf,
-    publishing_path: PathBuf,
-    final_path: PathBuf,
+    spool_path: Option<PathBuf>,
+    publishing_path: Option<PathBuf>,
+    final_path: Option<PathBuf>,
     spool_file: Option<File>,
     buffer: Vec<u8>,
+    buffer_capacity: usize,
     object_count: i64,
     payload_size: i64,
 }
@@ -49,6 +51,16 @@ impl StorageRuntime {
         lock_file
             .try_lock_exclusive()
             .map_err(|error| format!("storage root {} is already in use: {error}", root.display()))?;
+
+        let temporary_root = root.join(TEMP_DIRECTORY_NAME);
+        if temporary_root.exists() {
+            std::fs::remove_dir_all(&temporary_root).map_err(|error| {
+                format!("failed to clear temporary directory {}: {error}", temporary_root.display())
+            })?;
+        }
+        std::fs::create_dir(&temporary_root).map_err(|error| {
+            format!("failed to create temporary directory {}: {error}", temporary_root.display())
+        })?;
 
         Ok(Self {
             handle: StorageHandle {
@@ -71,36 +83,42 @@ impl StorageRuntime {
 }
 
 impl StorageHandle {
-    pub(crate) fn create_journal(
-        &self,
-        session_id: u64,
-        started_at_millis: i64,
-    ) -> Result<SessionJournal, String> {
-        let (year, month, day, hour, minute, second) = utc_path_parts_from_millis(started_at_millis)?;
-        let temporary_root = self.root.join(TEMP_DIRECTORY_NAME);
-        let spool_path = temporary_root.join(format!("{session_id}.events"));
-        let publishing_path = temporary_root.join(format!("{session_id}.block"));
-        let final_path = self.root.join(format!(
-            "sessions/{year:04}/{month:02}/{day:02}/T{hour:02}{minute:02}{second:02}-{session_id}.avro"
-        ));
-        if spool_path.exists() || publishing_path.exists() || final_path.exists() {
-            return Err(format!("session file already exists for session {session_id}"));
-        }
-
-        Ok(SessionJournal {
+    pub(crate) fn create_journal(&self, buffer_capacity: usize) -> SessionJournal {
+        let mut buffer = Vec::with_capacity(buffer_capacity);
+        // Commit the configured reusable allocation at startup, not on first traffic.
+        buffer.resize(buffer_capacity, 0);
+        std::hint::black_box(buffer.as_slice());
+        buffer.clear();
+        SessionJournal {
             root: self.root.clone(),
-            spool_path,
-            publishing_path,
-            final_path,
+            spool_path: None,
+            publishing_path: None,
+            final_path: None,
             spool_file: None,
-            buffer: Vec::with_capacity(SESSION_BUFFER_CAPACITY),
+            buffer,
+            buffer_capacity,
             object_count: 0,
             payload_size: 0,
-        })
+        }
     }
 }
 
 impl SessionJournal {
+    pub(crate) fn reset(
+        &mut self,
+        session_id: Id128,
+        started_at_millis: i64,
+    ) -> Result<(), String> {
+        self.abandon();
+        let (year, month, day, hour, minute, second) = utc_path_parts_from_millis(started_at_millis)?;
+        let temporary_root = self.root.join(TEMP_DIRECTORY_NAME);
+        self.spool_path = Some(temporary_root.join(format!("{session_id}.events")));
+        self.publishing_path = Some(temporary_root.join(format!("{session_id}.block")));
+        self.final_path = Some(self.root.join(format!(
+            "sessions/{year:04}/{month:02}/{day:02}/T{hour:02}{minute:02}{second:02}-{session_id}.avro"
+        )));
+        Ok(())
+    }
     pub(crate) fn append_event(&mut self, encoded_event: &[u8]) -> Result<(), String> {
         let event_size = i64::try_from(encoded_event.len())
             .map_err(|_| "event length exceeds long range".to_string())?;
@@ -120,12 +138,12 @@ impl SessionJournal {
         Ok(())
     }
 
-    pub(crate) fn finish(mut self) -> Result<(), String> {
+    pub(crate) fn finish(&mut self) -> Result<(), String> {
         self.spill()
             .map_err(|error| format!("failed to write final session bytes: {error}"))?;
 
         let final_parent = self
-            .final_path
+            .final_path()
             .parent()
             .unwrap_or_else(|| self.root.as_path());
         std::fs::create_dir_all(final_parent).map_err(|error| {
@@ -135,7 +153,7 @@ impl SessionJournal {
             )
         })?;
         let temporary_parent = self
-            .publishing_path
+            .publishing_path()
             .parent()
             .unwrap_or_else(|| self.root.as_path());
         std::fs::create_dir_all(temporary_parent).map_err(|error| {
@@ -144,30 +162,16 @@ impl SessionJournal {
                 temporary_parent.display()
             )
         })?;
-        if self.final_path.exists() {
-            return Err(format!(
-                "refusing to replace completed session file {}",
-                self.final_path.display()
-            ));
-        }
-
         let mut publishing_file = OpenOptions::new()
             .create_new(true)
             .write(true)
-            .open(&self.publishing_path)
+            .open(self.publishing_path())
             .map_err(|error| {
                 format!(
                     "failed to create publishing file {}: {error}",
-                    self.publishing_path.display()
+                    self.publishing_path().display()
                 )
             })?;
-        publishing_file.try_lock_exclusive().map_err(|error| {
-            format!(
-                "failed to lock publishing file {}: {error}",
-                self.publishing_path.display()
-            )
-        })?;
-
         let mut header = Vec::with_capacity(20);
         encode_long(self.object_count, &mut header);
         encode_long(self.payload_size, &mut header);
@@ -191,23 +195,47 @@ impl SessionJournal {
         }
 
         drop(publishing_file);
-        std::fs::rename(&self.publishing_path, &self.final_path).map_err(|error| {
+        std::fs::rename(self.publishing_path(), self.final_path()).map_err(|error| {
             format!(
                 "failed to publish session {} as {}: {error}",
-                self.publishing_path.display(),
-                self.final_path.display()
+                self.publishing_path().display(),
+                self.final_path().display()
             )
         })?;
 
         self.spool_file.take();
-        let _ = std::fs::remove_file(&self.spool_path);
+        let _ = std::fs::remove_file(self.spool_path());
+        self.clear_logical();
         Ok(())
+    }
+
+    pub(crate) fn abandon(&mut self) {
+        self.spool_file.take();
+        self.clear_logical();
+    }
+
+    fn clear_logical(&mut self) {
+        self.buffer.clear();
+        self.object_count = 0;
+        self.payload_size = 0;
+        self.spool_path = None;
+        self.publishing_path = None;
+        self.final_path = None;
+    }
+
+    fn spool_path(&self) -> &PathBuf { self.spool_path.as_ref().expect("journal is active") }
+    fn publishing_path(&self) -> &PathBuf { self.publishing_path.as_ref().expect("journal is active") }
+    fn final_path(&self) -> &PathBuf { self.final_path.as_ref().expect("journal is active") }
+
+    #[cfg(test)]
+    pub(crate) fn buffer_identity(&self) -> (*const u8, usize) {
+        (self.buffer.as_ptr(), self.buffer.capacity())
     }
 
     fn ensure_spool_file(&mut self) -> std::io::Result<&mut File> {
         if self.spool_file.is_none() {
             let parent = self
-                .spool_path
+                .spool_path()
                 .parent()
                 .unwrap_or_else(|| self.root.as_path());
             std::fs::create_dir_all(parent)?;
@@ -215,12 +243,7 @@ impl SessionJournal {
                 .create_new(true)
                 .read(true)
                 .write(true)
-                .open(&self.spool_path)?;
-            if let Err(error) = file.try_lock_exclusive() {
-                drop(file);
-                let _ = std::fs::remove_file(&self.spool_path);
-                return Err(error);
-            }
+                .open(self.spool_path())?;
             self.spool_file = Some(file);
         }
         Ok(self
@@ -247,10 +270,10 @@ impl Write for SessionJournal {
     fn write(&mut self, mut bytes: &[u8]) -> std::io::Result<usize> {
         let original_length = bytes.len();
         while !bytes.is_empty() {
-            if self.buffer.len() == SESSION_BUFFER_CAPACITY {
+            if self.buffer.len() == self.buffer_capacity {
                 self.spill()?;
             }
-            let remaining = SESSION_BUFFER_CAPACITY - self.buffer.len();
+            let remaining = self.buffer_capacity - self.buffer.len();
             let copy_length = remaining.min(bytes.len());
             self.buffer.extend_from_slice(&bytes[..copy_length]);
             bytes = &bytes[copy_length..];
@@ -322,77 +345,67 @@ fn civil_date_from_days(days_since_epoch: i64) -> (i32, u32, u32) {
     (year as i32, month as u32, day as u32)
 }
 
-pub(crate) fn remove_stale_temporary_files(
-    root: &Path,
-    minimum_age: Duration,
-) -> Result<usize, String> {
-    let temporary_root = root.join(TEMP_DIRECTORY_NAME);
-    if !temporary_root.exists() {
-        return Ok(0);
-    }
-
-    let now = SystemTime::now();
-    let mut removed = 0usize;
-    visit_files(&temporary_root, &mut |path| {
-        let modified = path
-            .metadata()
-            .and_then(|metadata| metadata.modified())
-            .map_err(|error| format!("failed to inspect {}: {error}", path.display()))?;
-        if now.duration_since(modified).unwrap_or_default() < minimum_age {
-            return Ok(());
-        }
-
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
-            .map_err(|error| format!("failed to open {} for cleanup: {error}", path.display()))?;
-        match file.try_lock_exclusive() {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
-            Err(error) => {
-                return Err(format!(
-                    "failed to lock temporary session {}: {error}",
-                    path.display()
-                ));
-            }
-        }
-        let _ = FileExt::unlock(&file);
-        drop(file);
-
-        match std::fs::remove_file(path) {
-            Ok(()) => removed = removed.saturating_add(1),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(format!("failed to remove {}: {error}", path.display()));
-            }
-        }
-        Ok(())
-    })?;
-    Ok(removed)
-}
-
-fn visit_files(
-    directory: &Path,
-    visitor: &mut impl FnMut(&Path) -> Result<(), String>,
-) -> Result<(), String> {
-    for entry in std::fs::read_dir(directory)
-        .map_err(|error| format!("failed to read {}: {error}", directory.display()))?
-    {
-        let entry = entry.map_err(|error| format!("failed to read directory entry: {error}"))?;
-        let path = entry.path();
-        if path.is_dir() {
-            visit_files(&path, visitor)?;
-        } else if path.is_file() {
-            visitor(&path)?;
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 pub(crate) fn utc_path_parts_for_test(
     unix_millis: i64,
 ) -> Result<(i32, u32, u32, u32, u32, u32), String> {
     utc_path_parts_from_millis(unix_millis)
+}
+
+pub(crate) fn benchmark_session_acceptance(iterations: usize) -> Result<u128, String> {
+    let root = std::env::temp_dir().join(format!("tinyanalytics_acceptance_bench_{}", std::process::id()));
+    let runtime = StorageRuntime::open(root.clone())?;
+    let mut journal = runtime.handle().create_journal(SESSION_BUFFER_CAPACITY);
+    let mut event = Vec::with_capacity(140);
+    encode_long(1_700_000_000_000, &mut event);
+    encode_long(3, &mut event);
+    encode_long(120, &mut event);
+    event.extend(std::iter::repeat_n(b'x', 120));
+    encode_long(0, &mut event);
+    let batch = 1_500usize;
+    let mut measured = 0u128;
+    let mut completed = 0usize;
+    while completed < iterations {
+        journal.reset(benchmark_id(completed / batch + 1), 1_700_000_000_000)?;
+        let this_batch = batch.min(iterations - completed);
+        let started = std::time::Instant::now();
+        for _ in 0..this_batch { journal.append_event(&event)?; }
+        measured += started.elapsed().as_nanos();
+        journal.abandon();
+        completed += this_batch;
+    }
+    drop(runtime);
+    std::fs::remove_dir_all(root).map_err(|error| error.to_string())?;
+    Ok(measured)
+}
+
+pub(crate) fn benchmark_spill(iterations: usize) -> Result<u128, String> {
+    let root = std::env::temp_dir().join(format!("tinyanalytics_spill_bench_{}", std::process::id()));
+    let runtime = StorageRuntime::open(root.clone())?;
+    let mut journal = runtime.handle().create_journal(SESSION_BUFFER_CAPACITY);
+    let mut crossing = Vec::with_capacity(512);
+    encode_long(0, &mut crossing);
+    encode_long(3, &mut crossing);
+    encode_long(507, &mut crossing);
+    crossing.extend(std::iter::repeat_n(b'x', 507));
+    encode_long(0, &mut crossing);
+    debug_assert_eq!(crossing.len(), 512);
+    let mut measured = 0u128;
+    for index in 0..iterations {
+        journal.reset(benchmark_id(index + 1), 1_700_000_000_000)?;
+        journal.buffer.resize(SESSION_BUFFER_CAPACITY - 1, 0x33);
+        let started = std::time::Instant::now();
+        journal.append_event(&crossing)?;
+        measured += started.elapsed().as_nanos();
+        journal.abandon();
+    }
+    drop(runtime);
+    std::fs::remove_dir_all(root).map_err(|error| error.to_string())?;
+    Ok(measured)
+}
+
+fn benchmark_id(value: usize) -> Id128 {
+    let mut bytes = [0u8; 16];
+    bytes[8..].copy_from_slice(&(value as u64).to_be_bytes());
+    Id128::from_bytes(bytes).expect("benchmark id is nonzero")
 }

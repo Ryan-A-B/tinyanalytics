@@ -15,14 +15,12 @@ pub(crate) struct TokenClaims {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum AccessScope {
-    Read,
     Write,
 }
 
 impl AccessScope {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
-            AccessScope::Read => "read",
             AccessScope::Write => "write",
         }
     }
@@ -30,9 +28,8 @@ impl AccessScope {
 
 pub(crate) fn parse_access_scope(value: &str) -> Result<AccessScope, String> {
     match value {
-        "read" => Ok(AccessScope::Read),
         "write" => Ok(AccessScope::Write),
-        _ => Err("invalid access scope; expected read or write".to_string()),
+        _ => Err("invalid access scope; expected write".to_string()),
     }
 }
 
@@ -72,10 +69,7 @@ pub(crate) fn decode_token(config: &AuthConfig, token: &str) -> Result<TokenClai
 
 pub(crate) fn authorize(claims: &TokenClaims, required_scope: AccessScope) -> Result<(), String> {
     let token_scope = parse_access_scope(&claims.access)?;
-    match (token_scope, required_scope) {
-        (AccessScope::Write, AccessScope::Write) => Ok(()),
-        (AccessScope::Write, AccessScope::Read) => Ok(()),
-        (AccessScope::Read, AccessScope::Read) => Ok(()),
-        (AccessScope::Read, AccessScope::Write) => Err("token does not have write access".to_string()),
-    }
+    (token_scope == required_scope)
+        .then_some(())
+        .ok_or_else(|| "token does not have write access".to_string())
 }

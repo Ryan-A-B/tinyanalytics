@@ -4,12 +4,11 @@ services:
       context: ./services/tinyanalytics
     image: tinyanalytics:v0
     container_name: tinyanalytics-backend
+    user: "${TINYANALYTICS_UID:-1000}:${TINYANALYTICS_GID:-1000}"
     environment:
       ANALYTICS_HOST: ${ANALYTICS_HOST:-0.0.0.0}
       ANALYTICS_PORT: ${ANALYTICS_PORT:-9000}
       ANALYTICS_DATA_DIR: ${ANALYTICS_DATA_DIR:-/app/data}
-      ANALYTICS_MAX_SESSIONS: ${ANALYTICS_MAX_SESSIONS:-32}
-      ANALYTICS_SESSION_TTL_SECONDS: ${ANALYTICS_SESSION_TTL_SECONDS:-60}
       ANALYTICS_JWT_SECRET: ${ANALYTICS_JWT_SECRET:-dev-jwt-secret-change-me}
     ports:
       - "9000:9000"
@@ -24,3 +23,9 @@ services:
       - "9201:9201"
     volumes:
       - ./web:/site:ro
+    networks:
+      - agent-net
+
+networks:
+  agent-net:
+    external: true

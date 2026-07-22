@@ -1,31 +1,25 @@
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::{HeaderMap, Method, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
-use axum::{Json, Router};
+use axum::Router;
 use tower_http::cors::{AllowHeaders, AllowOrigin, CorsLayer};
 
 use crate::auth::{authorize, decode_token, AccessScope};
-use crate::models::{AccessTokenQuery, AppState, KeepAliveResponse, SessionCreateResponse};
-use crate::parser::validate_event;
-use crate::session::{CreateSessionError, RouteError};
+use crate::id::Id128;
+use crate::models::{AccessTokenQuery, AppState, IngressError};
+use crate::parser::{validate_create_event, validate_event};
 use crate::storage::now_utc_millis;
 
-const MAX_INGEST_BODY_BYTES: usize = 1024;
-
 pub(crate) fn build_router(state: AppState) -> Router {
+    let body_limit = state.max_event_body_bytes;
     Router::new()
         .route("/sessions", post(handle_create_session).options(handle_options))
-        .route(
-            "/sessions/:session_id/events",
-            post(handle_events).options(handle_options),
-        )
-        .route(
-            "/sessions/:session_id/ping",
-            post(handle_ping).options(handle_options),
-        )
-        .layer(DefaultBodyLimit::max(MAX_INGEST_BODY_BYTES))
+        .route("/sessions/:session_id/events", post(handle_events).options(handle_options))
+        .route("/sessions/:session_id/ping", post(handle_ping).options(handle_options))
+        .layer(DefaultBodyLimit::max(body_limit))
         .layer(
             CorsLayer::new()
                 .allow_origin(AllowOrigin::mirror_request())
@@ -33,139 +27,90 @@ pub(crate) fn build_router(state: AppState) -> Router {
                 .allow_headers(AllowHeaders::mirror_request())
                 .allow_credentials(true),
         )
+        .layer(middleware::map_response(add_no_store))
         .with_state(state)
 }
 
 async fn handle_create_session(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Query(query): Query<AccessTokenQuery>,
+    State(state): State<AppState>, headers: HeaderMap,
+    Query(query): Query<AccessTokenQuery>, body: Bytes,
 ) -> Response {
-    if let Err(response) = authorize_request(
-        &state,
-        &headers,
-        query.access_token.as_deref(),
-        AccessScope::Write,
-    ) {
-        return response;
-    }
-
-    match state.sessions.create_session(now_utc_millis()) {
-        Ok(output) => Json(SessionCreateResponse {
-            session_id: output.session_id,
-            expires_at_millis: output.expires_at_millis,
-            ttl_seconds: output.ttl_seconds,
-            heartbeat_interval_seconds: output.heartbeat_interval_seconds,
-        })
-        .into_response(),
-        Err(CreateSessionError::Capacity) => {
-            (StatusCode::TOO_MANY_REQUESTS, "session capacity reached").into_response()
-        }
-        Err(CreateSessionError::Unavailable) => {
-            (StatusCode::SERVICE_UNAVAILABLE, "ingress is shutting down").into_response()
-        }
-        Err(CreateSessionError::IdGeneration) => {
-            (StatusCode::INTERNAL_SERVER_ERROR, "failed generating session id").into_response()
-        }
-        Err(CreateSessionError::Storage(error)) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("failed creating session journal: {error}"),
-        )
-            .into_response(),
+    if let Err(response) = authorize_request(&state, &headers, query.access_token.as_deref()) { return response; }
+    let received_at = now_utc_millis();
+    let (create, event) = match validate_create_event(body, received_at, state.max_clock_skew) {
+        Ok(value) => value,
+        Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
+    };
+    let _client_timestamp_was_validated = create.event_time_millis;
+    match state.supervisor.create_session(create.session_id, create.client_id, received_at, event).await {
+        Ok(()) => StatusCode::CREATED.into_response(),
+        Err(error) => ingress_error_response(error),
     }
 }
 
 async fn handle_events(
-    State(state): State<AppState>,
-    Path(session_id): Path<u64>,
-    headers: HeaderMap,
-    Query(query): Query<AccessTokenQuery>,
-    body: Bytes,
+    State(state): State<AppState>, Path(session_id): Path<String>, headers: HeaderMap,
+    Query(query): Query<AccessTokenQuery>, body: Bytes,
 ) -> Response {
-    if let Err(response) = authorize_request(
-        &state,
-        &headers,
-        query.access_token.as_deref(),
-        AccessScope::Write,
-    ) {
-        return response;
-    }
-
-    if let Err(error) = validate_event(&body) {
-        return (StatusCode::BAD_REQUEST, error).into_response();
-    }
-
-    match state.sessions.ingest_event(session_id, body).await {
+    if let Err(response) = authorize_request(&state, &headers, query.access_token.as_deref()) { return response; }
+    let session_id = match parse_session_id(&session_id) { Ok(value) => value, Err(response) => return response };
+    let event = match validate_event(body, now_utc_millis(), state.max_clock_skew) {
+        Ok(value) => value,
+        Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
+    };
+    match state.supervisor.event(session_id, event).await {
         Ok(()) => StatusCode::ACCEPTED.into_response(),
-        Err(error) => route_error_response(error, "ingest failed"),
+        Err(error) => ingress_error_response(error),
     }
 }
 
 async fn handle_ping(
-    State(state): State<AppState>,
-    Path(session_id): Path<u64>,
-    headers: HeaderMap,
-    Query(query): Query<AccessTokenQuery>,
+    State(state): State<AppState>, Path(session_id): Path<String>, headers: HeaderMap,
+    Query(query): Query<AccessTokenQuery>, body: Bytes,
 ) -> Response {
-    if let Err(response) = authorize_request(
-        &state,
-        &headers,
-        query.access_token.as_deref(),
-        AccessScope::Write,
-    ) {
-        return response;
-    }
-
-    match state.sessions.keep_alive(session_id).await {
-        Ok(output) => Json(KeepAliveResponse {
-            session_id: output.session_id,
-            expires_at_millis: output.expires_at_millis,
-        })
-        .into_response(),
-        Err(error) => route_error_response(error, "ping failed"),
+    if let Err(response) = authorize_request(&state, &headers, query.access_token.as_deref()) { return response; }
+    if !body.is_empty() { return (StatusCode::BAD_REQUEST, "ping body must be empty").into_response(); }
+    let session_id = match parse_session_id(&session_id) { Ok(value) => value, Err(response) => return response };
+    match state.supervisor.ping(session_id).await {
+        Ok(()) => StatusCode::ACCEPTED.into_response(),
+        Err(error) => ingress_error_response(error),
     }
 }
 
-fn route_error_response(error: RouteError, context: &str) -> Response {
+fn ingress_error_response(error: IngressError) -> Response {
     match error {
-        RouteError::NotFound => (StatusCode::GONE, "session not found or closed").into_response(),
-        RouteError::Full => (StatusCode::TOO_MANY_REQUESTS, "session channel is full").into_response(),
-        RouteError::Failed(error) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("{context}: {error}"),
-        )
-            .into_response(),
+        IngressError::NoAvailableWorker => (StatusCode::SERVICE_UNAVAILABLE, "no worker available").into_response(),
+        IngressError::SupervisorFull => (StatusCode::SERVICE_UNAVAILABLE, "supervisor queue is full").into_response(),
+        IngressError::SupervisorUnavailable => (StatusCode::SERVICE_UNAVAILABLE, "ingress is unavailable").into_response(),
+        IngressError::SessionNotFound => (StatusCode::NOT_FOUND, "session not found or inactive").into_response(),
+        IngressError::DuplicateSession => (StatusCode::CONFLICT, "session id is already active").into_response(),
+        IngressError::WorkerMailboxFull => (StatusCode::SERVICE_UNAVAILABLE, "worker queue is full").into_response(),
+        IngressError::WorkerFailed | IngressError::StorageFailure => (StatusCode::INTERNAL_SERVER_ERROR, "ingress worker failed").into_response(),
     }
 }
 
-fn authorize_request(
-    state: &AppState,
-    headers: &HeaderMap,
-    query_token: Option<&str>,
-    required_scope: AccessScope,
-) -> Result<(), Response> {
+fn parse_session_id(value: &str) -> Result<Id128, Response> {
+    Id128::parse_hex(value).map_err(|error| (StatusCode::BAD_REQUEST, error).into_response())
+}
+
+fn authorize_request(state: &AppState, headers: &HeaderMap, query_token: Option<&str>) -> Result<(), Response> {
     let token = extract_access_token(headers, query_token)
         .ok_or_else(|| (StatusCode::UNAUTHORIZED, "access token required").into_response())?;
     let claims = decode_token(&state.auth_config, &token)
         .map_err(|_| (StatusCode::UNAUTHORIZED, "invalid access token").into_response())?;
-    authorize(&claims, required_scope)
-        .map_err(|error| (StatusCode::FORBIDDEN, error).into_response())
+    authorize(&claims, AccessScope::Write).map_err(|error| (StatusCode::FORBIDDEN, error).into_response())
 }
 
 fn extract_access_token(headers: &HeaderMap, query_token: Option<&str>) -> Option<String> {
-    if let Some(value) = query_token {
-        if !value.is_empty() {
-            return Some(value.to_string());
-        }
-    }
-    headers
-        .get("authorization")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .filter(|value| !value.is_empty())
-        .map(ToString::to_string)
+    query_token.filter(|value| !value.is_empty()).map(ToString::to_string).or_else(|| {
+        headers.get("authorization").and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer ")).filter(|value| !value.is_empty()).map(ToString::to_string)
+    })
 }
 
-async fn handle_options() -> impl IntoResponse {
-    StatusCode::NO_CONTENT
+async fn add_no_store(mut response: Response) -> Response {
+    response.headers_mut().insert("cache-control", HeaderValue::from_static("no-store"));
+    response
 }
+
+async fn handle_options() -> impl IntoResponse { StatusCode::NO_CONTENT }

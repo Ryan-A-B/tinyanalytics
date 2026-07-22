@@ -1,26 +1,32 @@
-# Ingress memory benchmark
+# Ingress benchmarks
 
-## 17 July 2026 pre-manifest-removal baseline
+Measured 22 July 2026 on Linux x86_64 with Rust 1.97.0 and the Tokio multi-thread runtime.
 
-Environment:
+Run the three release microbenchmarks with:
 
-- Rust 1.97.0
-- optimized release build
-- Linux x86_64
-- Tokio multi-thread runtime, 13 process threads in this environment
-- 32 configured and active sessions
-- each session received 260 page views with an 850-byte path
-- each 256 KiB session buffer was therefore touched to roughly 240 KiB
-- authentication, HTTP parsing, JSON serialization, session tasks, manifest task, and storage lock were enabled
+```bash
+cd services/tinyanalytics
+cargo run --release --bin ingress-bench
+```
 
-Observed from `/proc/{pid}/status` after the load:
+Observed representative results:
 
 ```text
-VmRSS:  13420 kB
-VmHWM:  13420 kB
+session acceptance: 11.62 ns/op, 86,041,616.33 ops/s
+spill: 125,060.84 ns/op, 7,996.11 ops/s
+spill throughput: 1,999.03 MiB/s
+supervisor route: 117.10 ns/op, 8,539,651.46 ops/s
+supervisor unknown: 42.37 ns/op, 23,601,402.35 ops/s
+```
+
+Acceptance uses the real append-and-counter path with a preallocated buffer and resets outside timed batches. Spill prefills a real journal immediately below 256 KiB and times the crossing append into a unique spool. Supervisor routing uses 32 active mappings, performs the real lookup/state-check/`try_send` path, and drains the selected mailbox; unknown rejection is measured separately.
+
+The RSS run used the optimized service with authentication, HTTP, supervisor, bounded channels, 32 persistent workers, and all 32 reusable 256 KiB buffers touched at startup. `/proc/{pid}/status` reported:
+
+```text
+VmRSS: 13,012 kB
+VmHWM: 13,012 kB
 Threads: 13
 ```
 
-The service stayed about 18.9 MiB below the 32 MiB target. Graceful shutdown then produced 32 session files and 32 manifest entries totaling 7.8 MiB. This historical run predates directory-based publication; the manifest task and entries no longer exist.
-
-This is a representative baseline, not the final hostile-load acceptance run. Requests were sent sequentially, so the measurement did not hold all eight slots in all 32 session channels full at the same instant. The final deployment benchmark should add simultaneous channel saturation, spills, and normal observability while preserving the same release build and measurement method.
+This is 19.3 MiB below the 32 MiB target. The measurement is the initial 32-worker configuration, not a hostile simultaneous-saturation benchmark.

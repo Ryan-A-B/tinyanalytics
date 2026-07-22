@@ -16,6 +16,7 @@ echo "Ports: ${HOST_PORT}:${CONTAINER_PORT}"
 echo "Data mount: ${DATA_DIR}:/app/data"
 
 docker run --rm \
+  --user "$(id -u):$(id -g)" \
   -p "${HOST_PORT}:${CONTAINER_PORT}" \
   -v "${DATA_DIR}:/app/data" \
   -e ANALYTICS_JWT_SECRET \
